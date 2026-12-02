@@ -51,6 +51,11 @@ setup() ->
     application:ensure_all_started(rocksdb),
     application:set_env(beamchain, datadir, TmpDir),
     application:set_env(beamchain, network, regtest),
+    %% Earlier EUnit modules leave BEAMCHAIN_DATADIR / BEAMCHAIN_NETWORK set
+    %% in the OS environment, which outrank application env in
+    %% beamchain_config and would redirect this fixture to a foreign datadir.
+    os:unsetenv("BEAMCHAIN_DATADIR"),
+    os:unsetenv("BEAMCHAIN_NETWORK"),
     catch gen_server:stop(beamchain_header_sync),
     catch gen_server:stop(beamchain_chainstate),
     catch beamchain_db:stop(),
@@ -247,3 +252,24 @@ no_whole_index_walk() ->
     ?assertEqual(0, meck:num_calls(beamchain_db, get_all_block_indexes, '_')),
     meck:unload(beamchain_db),
     ok = gen_server:stop(beamchain_chainstate).
+
+leaked_env_datadir_isolated_test() ->
+    ForeignDir = filename:join(["/tmp",
+                                "beamchain_invalidate_sticky_foreign_" ++
+                                integer_to_list(erlang:unique_integer([positive]))]),
+    ok = filelib:ensure_dir(filename:join(ForeignDir, "dummy")),
+    try
+        os:putenv("BEAMCHAIN_DATADIR", ForeignDir),
+        os:putenv("BEAMCHAIN_NETWORK", "testnet4"),
+        TmpDir = setup(),
+        try
+            ?assertEqual(regtest, beamchain_config:network()),
+            ?assert(lists:prefix(TmpDir, beamchain_config:datadir()))
+        after
+            teardown(TmpDir)
+        end
+    after
+        os:unsetenv("BEAMCHAIN_DATADIR"),
+        os:unsetenv("BEAMCHAIN_NETWORK"),
+        os:cmd("rm -rf " ++ ForeignDir)
+    end.

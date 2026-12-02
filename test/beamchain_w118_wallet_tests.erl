@@ -1110,11 +1110,24 @@ g27_listunspent_exists_test_() ->
          ?assertNotEqual(nomatch, Has)
        end),
       ?_test(begin
-         %% BUG-14 observability: source default min_conf in rpc_listunspent
+         %% BUG-14 observability: rpc_listunspent delegates parameter parsing
+         %% to parse_listunspent_params/1, which still defaults Min=0 and
+         %% Max=9999999 (Core defaults minconf=1).
          {ok, Src} = file:read_file(beamchain_rpc_path()),
-         %% Look for "{0, 9999999}" — the default tuple
-         Has = binary:match(Src, <<"[] -> {0, 9999999}">>),
-         ?assertNotEqual(nomatch, Has)
+         ?assertNotEqual(nomatch,
+             binary:match(Src, <<"case parse_listunspent_params(Params) of">>)),
+         {Pos, _} = binary:match(Src, <<"parse_listunspent_params(Params) ->">>),
+         Rest = binary:part(Src, Pos, byte_size(Src) - Pos),
+         Body = case binary:match(Rest, <<"\n\n">>) of
+             {EndPos, _} -> binary:part(Rest, 0, EndPos);
+             nomatch -> Rest
+         end,
+         {MinPos, _} = binary:match(Body, <<"Min = case Params of">>),
+         {MaxPos, _} = binary:match(Body, <<"Max = case Params of">>),
+         MinBody = binary:part(Body, MinPos, MaxPos - MinPos),
+         MaxBody = binary:part(Body, MaxPos, byte_size(Body) - MaxPos),
+         ?assertNotEqual(nomatch, binary:match(MinBody, <<"_ -> 0">>)),
+         ?assertNotEqual(nomatch, binary:match(MaxBody, <<"_ -> 9999999">>))
        end)
      ]}.
 

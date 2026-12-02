@@ -276,19 +276,21 @@ g12_no_force_processing_flag_test() ->
     ?assert(true).
 
 %%% ===================================================================
-%%% G13 mapBlockSource attribution for cmpctblock-derived blocks
-%%%      — Core net_processing.cpp:4690, 3513 — MISSING (BUG-19, P2)
+%%% G13 mapBlockSource attribution for downloaded blocks
+%%%      — Core net_processing.cpp:4690, 3513 — CLOSED
+%%%
+%%% CLOSED: beamchain_block_sync.erl now tracks delivering peers in
+%%% #state.block_source (Height => PeerPid) and punishes the delivering
+%%% peer in invalid_block_found/4. Original absence assertion flipped
+%%% to a positive "block_source present" assertion.
 %%% ===================================================================
 
 g13_no_map_block_source_test() ->
-    %% AUDIT MARKER: Core records (block_hash → (peer_id, false))
-    %% for compact-block-derived blocks so BlockChecked can punish the
-    %% peer if validation fails. beamchain has no equivalent table.
-    ?assertNot(src_contains("beamchain_block_sync.erl",
-                            <<"map_block_source">>)),
-    ?assertNot(src_contains("beamchain_block_sync.erl",
-                            <<"mapBlockSource">>)),
-    ?assert(true).
+    %% CLOSED AUDIT MARKER: beamchain_block_sync.erl tracks delivering
+    %% peers in #state.block_source (Core mapBlockSource equivalent) so
+    %% invalid_block_found/4 punishes the delivering peer.
+    ?assert(src_contains("beamchain_block_sync.erl",
+                         <<"block_source">>)).
 
 %%% ===================================================================
 %%% G14 MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3 cap
