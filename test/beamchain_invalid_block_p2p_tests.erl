@@ -135,10 +135,9 @@ block_sync_test_() ->
                                                          timeout}}, connect)
                  end}
       end,
-      fun(T) -> {"NON-verdict (BLOCK_MUTATED bad_merkle_root): not marked, "
-                 "nobody punished, retried",
-                 fun() -> non_verdict_retried(T, {error, bad_merkle_root},
-                                              check)
+      fun(T) -> {"BLOCK_MUTATED (bad_merkle_root): not marked, DELIVERING "
+                 "peer punished, re-requested from honest peer",
+                 fun() -> mutated_block_punished_and_rerequested(T)
                  end}
       end]}.
 
@@ -232,6 +231,33 @@ non_verdict_retried(Tab, Err, Where) ->
     %% retried: requested again
     ?assertEqual([{X, B}], new_requests()),
     X ! stop.
+
+mutated_block_punished_and_rerequested(Tab) ->
+    ets:insert(Tab, {check_result, {error, bad_merkle_root}}),
+    X = spawn(fun() -> receive stop -> ok end end),
+    H = spawn(fun() -> receive stop -> ok end end),
+    B = height_hash(100),
+    S0 = beamchain_block_sync:test_state(#{
+        status => syncing, next_to_validate => 100, target_height => 100,
+        download_queue => [100], in_flight => #{}, hash_to_height => #{},
+        downloaded => #{}, peers => #{X => #{}}, peer_stats => #{X => 0}}),
+    {noreply, S1} = beamchain_block_sync:handle_info(continue_validation, S0),
+    ?assertEqual([{X, B}], new_requests()),
+    {noreply, S2} = beamchain_block_sync:handle_cast({block, X, mk_block(100)},
+                                                     S1),
+    ?assertNot(meck:called(beamchain_chainstate, invalid_block_found, '_')),
+    ?assertNot(meck:called(beamchain_header_sync, invalid_block_found, '_')),
+    ?assertEqual(1, meck:num_calls(beamchain_peer_manager, misbehaving,
+                                   [X, 100, '_'])),
+    ?assertEqual(syncing, beamchain_block_sync:test_get(status, S2)),
+    ?assertEqual(#{}, beamchain_block_sync:test_get(validation_failures, S2)),
+    ?assertEqual([], new_requests()),
+    %% Honest peer H connects and is asked for the block.
+    ets:delete(Tab, check_result),
+    {noreply, _S3} = beamchain_block_sync:handle_cast(
+                       {peer_connected, H, #{}}, S2),
+    ?assertEqual([{H, B}], new_requests()),
+    X ! stop, H ! stop.
 
 two_peer_state(H, X) ->
     beamchain_block_sync:test_state(#{

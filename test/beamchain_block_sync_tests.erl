@@ -813,6 +813,7 @@ mutated_body_does_not_mark_header_failed_test_() ->
 
 mutated_body_does_not_mark_header_failed({_Tab, Honest, HonestHash}, Body) ->
     X = spawn(fun() -> receive stop -> ok end end),
+    H = spawn(fun() -> receive stop -> ok end end),
     S0 = mb_state(X),
     {noreply, S1} = beamchain_block_sync:handle_info(continue_validation, S0),
     ?assertEqual([HonestHash], collect_getdata()),
@@ -823,16 +824,21 @@ mutated_body_does_not_mark_header_failed({_Tab, Honest, HonestHash}, Body) ->
     ?assertEqual(false, meck:called(beamchain_header_sync, invalid_block_found, '_')),
     ?assertEqual(false, beamchain_chainstate:is_known_invalid(HonestHash)),
     ?assertEqual(false, meck:called(beamchain_chainstate, connect_block, '_')),
+    ?assertEqual(1, meck:num_calls(beamchain_peer_manager, misbehaving,
+                                   [X, 100, '_'])),
     ?assertEqual(syncing, beamchain_block_sync:test_get(status, S2)),
-    %% The honest block is asked for again ...
+    ?assertEqual([], collect_getdata()),
+    %% An honest peer connects, is asked for the block, and its real body connects.
+    {noreply, S2a} = beamchain_block_sync:handle_cast(
+                       {peer_connected, H, #{}}, S2),
     ?assertEqual([HonestHash], collect_getdata()),
-    %% ... and when the real body arrives it connects.
-    {noreply, S3} = beamchain_block_sync:handle_cast({block, X, Honest}, S2),
+    {noreply, S3} = beamchain_block_sync:handle_cast({block, H, Honest}, S2a),
     ?assertEqual(true, meck:called(beamchain_chainstate, connect_block, [Honest])),
     ?assertEqual(?MB_HEIGHT + 1,
                  beamchain_block_sync:test_get(next_to_validate, S3)),
     ?assertEqual(false, beamchain_chainstate:is_known_invalid(HonestHash)),
-    X ! stop.
+    X ! stop,
+    H ! stop.
 
 %% Positive control on the P2P path: the header COMMITS to a body with no
 %% coinbase, so the verdict is about the block -- it is marked FAILED and
