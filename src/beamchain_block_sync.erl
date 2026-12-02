@@ -50,7 +50,7 @@
 
 %% The verdict allow-list is also what the chainstate's failed-reorg
 %% rollback uses to decide whether to mark the failing block.
--export([is_consensus_verdict/1]).
+-export([is_consensus_verdict/1, is_block_mutated/1]).
 
 -ifdef(TEST).
 %% Test-only: expose the internal cmpctblock handler + a default #state{}
@@ -295,6 +295,7 @@ test_get(target_height, S)    -> S#state.target_height;
 test_get(peers, S)            -> S#state.peers;
 test_get(stuck_ticks, S)      -> S#state.stuck_ticks;
 test_get(validation_failures, S) -> S#state.validation_failures;
+test_get(block_source, S)     -> S#state.block_source;
 test_get(notfound_from, S)    -> S#state.notfound_from;
 test_get(connecting, S)       -> S#state.connecting;
 test_get(prepared, S)         -> S#state.prepared;
@@ -505,6 +506,7 @@ handle_cast_1({start_sync, Opts}, #state{status = idle,
         target_height = TargetHeight,
         block_source = #{},
         notfound_from = #{},
+        validation_failures = #{},
         peers = Peers,
         peer_stats = maps:from_list(
             [{Pid, #peer_stats{}} || Pid <- maps:keys(Peers)]),
@@ -1438,8 +1440,6 @@ handle_block_received(Peer, Block, BlockHash, State) ->
                         peer_stats = AllStats,
                         block_source = maps:put(Height, Peer,
                                                 State#state.block_source),
-                        notfound_from = maps:remove(BlockHash,
-                                                    State#state.notfound_from),
                         avg_block_bytes = update_avg_block_bytes(
                                             Block,
                                             State#state.avg_block_bytes)
@@ -1737,7 +1737,7 @@ decode_buffered(Bin) when is_binary(Bin) ->
 %% download state. Shared by inline and async validation, so both make the
 %% same decisions. {continue, _} when the cursor advanced (the caller may
 %% connect the next block), {stop, _} otherwise.
-apply_validation_result(NextH, _Hash, {ok, Outcome}, State) ->
+apply_validation_result(NextH, Hash, {ok, Outcome}, State) ->
     %% All three success outcomes advance the sequential cursor (the
     %% block was durably accepted at NextH); Outcome only controls
     %% logging + whether the active-chain post-steps ran inside
@@ -1770,7 +1770,8 @@ apply_validation_result(NextH, _Hash, {ok, Outcome}, State) ->
     State3a = remove_downloaded(NextH, State),
     {continue, State3a#state{
                  next_to_validate = NextH + 1,
-                 blocks_validated = State#state.blocks_validated + 1
+                 blocks_validated = State#state.blocks_validated + 1,
+                 notfound_from = maps:remove(Hash, State3a#state.notfound_from)
                }};
 apply_validation_result(NextH, _Hash, {skip_to, SkipH}, State) ->
     %% Block was already connected — jump next_to_validate to TipH+1 and
@@ -1820,7 +1821,12 @@ apply_validation_result(NextH, Hash, {error, Reason}, State) ->
         {false, false} when Reason =:= duplicate_invalid ->
             cached_invalid_block(NextH, Hash, State);
         {false, false} ->
-            validation_retry_or_halt(NextH, Reason, State)
+            case is_block_mutated(Reason) of
+                true ->
+                    mutated_block_received(NextH, Hash, Reason, State);
+                false ->
+                    validation_retry_or_halt(NextH, Reason, State)
+            end
     end,
     {stop, State2}.
 
@@ -1985,7 +1991,7 @@ halt_sync_aborted(NextH, Reason, State) ->
                  block_source = #{}}.
 
 %% A NON-verdict connect failure (local I/O / timeout, a killed script
-%% worker, a missing parent, a BLOCK_MUTATED body): unchanged behaviour --
+%% worker, a missing parent): unchanged behaviour --
 %% re-fetch and retry, halting after MAX_VALIDATION_RETRIES. The block is
 %% NOT marked invalid and nobody is punished: the next copy may be fine.
 validation_retry_or_halt(NextH, Reason, State) ->
@@ -2013,6 +2019,67 @@ validation_retry_or_halt(NextH, Reason, State) ->
             Queue = [NextH | StateR#state.download_queue],
             StateR#state{download_queue = Queue,
                          validation_failures = Failures2}
+    end.
+
+%% The block at NextH failed with a BLOCK_MUTATED reason (witness stripped
+%% or corrupted, merkle root mismatch, mutated merkle tree, duplicate txid).
+%% Core Chainstate::InvalidBlockFound skips BLOCK_MUTATED (validation.cpp:
+%% another peer's body or witness for the same header hash may be valid),
+%% while BlockChecked -> MaybePunishNodeForBlock punishes the sender
+%% (net_processing.cpp:1919-1924).
+%%
+%% Synchronously evict Source's unvalidated pipeline state (in-flight
+%% assignments, buffered blocks above NextH, and peers/peer_stats membership,
+%% plus recording Source in notfound_from for Hash so exempt manual/noban
+%% peers are never re-asked for Hash either) before fill_pipeline runs, keep
+%% status = syncing with NextH at the head of download_queue, and do NOT
+%% increment validation_failures.
+mutated_block_received(NextH, Hash, Reason, State0) ->
+    Source = maps:get(NextH, State0#state.block_source, undefined),
+    logger:warning("block_sync: block ~s at height ~B from ~p is mutated (~p) "
+                   "-- punishing sender, re-requesting without marking invalid",
+                   [hash_hex(Hash), NextH, Source, Reason]),
+    State1 = cancel_prepared(remove_downloaded(NextH, State0)),
+    case is_pid(Source) of
+        true ->
+            beamchain_peer_manager:misbehaving(
+              Source, 100,
+              iolist_to_binary(io_lib:format("mutated block: ~p", [Reason]))),
+            NF0 = State1#state.notfound_from,
+            NF1 = maps:put(Hash,
+                           lists:usort([Source | maps:get(Hash, NF0, [])]),
+                           NF0),
+            State2 = requeue_peer_blocks(Source,
+                                         State1#state{notfound_from = NF1}),
+            BufferedFromSource =
+                [H || H <- maps:keys(State2#state.downloaded),
+                      H > NextH,
+                      maps:get(H, State2#state.block_source, undefined)
+                          =:= Source],
+            State3 = lists:foldl(fun remove_downloaded/2,
+                                 State2, BufferedFromSource),
+            BlockSource2 = maps:filter(
+                             fun(_H, P) -> P =/= Source end,
+                             State3#state.block_source),
+            Peers2 = maps:remove(Source, State3#state.peers),
+            PeerStats2 = maps:remove(Source, State3#state.peer_stats),
+            RequeueFromBuf =
+                [H || H <- BufferedFromSource,
+                      not maps:is_key(H, State3#state.in_flight)],
+            Queue2 = [NextH | lists:usort(
+                                lists:delete(
+                                  NextH,
+                                  RequeueFromBuf ++
+                                      State3#state.download_queue))],
+            State3#state{block_source = BlockSource2,
+                         peers = Peers2,
+                         peer_stats = PeerStats2,
+                         download_queue = Queue2};
+        false ->
+            Queue2 = [NextH | lists:usort(
+                                lists:delete(NextH,
+                                             State1#state.download_queue))],
+            State1#state{download_queue = Queue2}
     end.
 
 %% The block at NextH failed CONSENSUS validation. Core:
@@ -2950,21 +3017,31 @@ unsolicited_connect_penalty(Reason) ->
         false -> 0
     end.
 
+%% Solicited or unsolicited BLOCK_MUTATED tokens (Core ValidationState
+%% BlockValidationResult::BLOCK_MUTATED): the header itself is not condemned
+%% (another copy of its body or witness may be valid), while the delivering
+%% peer is punished. Allow-list.
+-spec is_block_mutated(term()) -> boolean().
+is_block_mutated({check_block_failed, R}) ->
+    is_block_mutated(R);
+is_block_mutated({block_mutated, _}) ->
+    true;
+is_block_mutated(R) when is_atom(R) ->
+    lists:member(R, [bad_merkle_root, mutated_merkle, dup_txid,
+                     bad_witness_commitment, bad_witness_nonce,
+                     bad_witness_nonce_size, unexpected_witness,
+                     missing_witness_commitment]);
+is_block_mutated(_) ->
+    false.
+
 %% Punishable without being a marking verdict here: BLOCK_MUTATED (Core:
 %% punished, not marked invalid -- another copy of the header may be
 %% valid) and BLOCK_INVALID_HEADER / BLOCK_CHECKPOINT tokens this path
 %% sees (bad_version, checkpoint_mismatch). Allow-list.
 is_mutation({check_block_failed, R}) -> is_mutation(R);
-is_mutation({block_mutated, _}) -> true;
 is_mutation({bad_version, _}) -> true;
 is_mutation(checkpoint_mismatch) -> true;
-is_mutation(R) when is_atom(R) ->
-    lists:member(R, [bad_merkle_root, mutated_merkle, dup_txid,
-                     bad_witness_commitment, bad_witness_nonce,
-                     bad_witness_nonce_size, unexpected_witness,
-                     missing_witness_commitment]);
-is_mutation(_) ->
-    false.
+is_mutation(R) -> is_block_mutated(R).
 
 %% connect_block/1 for the unsolicited path: a gen_server:call exit (the
 %% 300 s timeout, a dead chainstate) is a local fault, returned as a

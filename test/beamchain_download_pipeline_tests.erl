@@ -649,21 +649,28 @@ prepared_check_verdict() ->
     ?assertMatch(#{status := idle}, status(5000)).
 
 %% Same, but the check says BLOCK_MUTATED (bad_merkle_root): not a verdict.
-%% Block 2 is dropped and asked for again, nothing is marked, and the good
-%% copy then connects.
+%% Block 2's sender is punished and evicted, nothing is marked, block 2 is
+%% asked for again from an honest peer, and the good copy then connects.
 prepared_check_mutation() ->
     make_chain(20, 0),
     fail_check(2, bad_merkle_root, 1),
     close_gate(1),
-    [P] = start(1, 20),
-    [beamchain_block_sync:handle_block(P, decoded(H)) || H <- [1, 2, 3]],
+    [P1, P2] = start(2, 20),
+    [beamchain_block_sync:handle_block(P1, decoded(H)) || H <- [1, 2, 3]],
     ?assert(wait_until(fun() -> in_connect(1) end, 2000)),
     release_gate(1),
-    %% Keep serving: block 2 is asked for again (once a request slot is
-    %% free) and its good copy connects.
+    ?assert(wait_until(
+              fun() ->
+                  meck:called(beamchain_peer_manager, misbehaving,
+                              [P1, 100, '_'])
+              end, 2000)),
+    %% Keep serving from remaining honest peer P2: block 2 is asked for again
+    %% and its good copy connects through 20.
     serve_all(fun decoded/1, fun in_order/1),
     ?assert(length([1 || H <- requested_hashes(),
                          H =:= hash_at_height(2)]) >= 2),
+    ?assertNot(meck:called(beamchain_peer_manager, misbehaving,
+                           [P2, '_', '_'])),
     ?assertNot(meck:called(beamchain_chainstate, invalid_block_found, '_')),
     ?assertEqual(lists:seq(1, 20), connected_heights()).
 
