@@ -27,7 +27,7 @@ To serve RPC over HTTPS, pass `--rpc-tls-cert` and `--rpc-tls-key`.
 ## Methods
 
 The node dispatches 141 methods (`handle_method/3` in `src/beamchain_rpc.erl`).
-They are grouped below the way Core's `help` groups them. 122 of them have the same
+They are grouped below the way Core's `help` groups them. 130 of them have the same
 name in Core v31.1.
 
 | Group | Methods |
