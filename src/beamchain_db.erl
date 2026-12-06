@@ -94,7 +94,7 @@
 
 %% Generic metadata and stats
 -export([get_meta/1, put_meta/2, get_db_stats/0]).
--export([coins_db_cache_bytes/0]).
+-export([coins_db_cache_bytes/0, set_coins_db_cache_bytes/1]).
 -export([db_cf_options/2, db_bloom_bits/0]).
 
 %% Pruning
@@ -1088,24 +1088,35 @@ direct_cf_handle(meta) -> persistent_term:get(beamchain_cf_meta);
 direct_cf_handle(undo) -> persistent_term:get(beamchain_cf_undo).
 
 %% @doc Configured on-disk coins-DB (RocksDB block) cache budget, in bytes.
-%% Mirrors Bitcoin Core's Chainstate::m_coinsdb_cache_size_bytes. Read-only
-%% accessor for the getchainstates RPC — pure, no gen_server hop. Reflects the
-%% --dbcache override when set; ?COINS_DB_CACHE_BYTES (256 MiB) otherwise.
+%% Mirrors Bitcoin Core's Chainstate::m_coinsdb_cache_size_bytes. Reads the
+%% live shared RocksDB LRU capacity directly when the DB is open, falling back
+%% to the configured startup split otherwise.
 -spec coins_db_cache_bytes() -> non_neg_integer().
-coins_db_cache_bytes() -> effective_coins_db_cache_bytes().
+coins_db_cache_bytes() ->
+    case persistent_term:get(beamchain_db_block_cache, undefined) of
+        undefined ->
+            effective_coins_db_cache_bytes();
+        BlockCache ->
+            rocksdb:cache_info(BlockCache, capacity)
+    end.
 
-%% PERF-ONLY: derive the coins block-cache budget in bytes from --dbcache.
-%% Unset --dbcache reproduces ?COINS_DB_CACHE_BYTES (256 MiB) exactly. Formula
-%% kept in sync with beamchain_chainstate:dbcache_rocksdb_mb/0.
+%% @doc Resize the shared RocksDB LRU block cache in place (used at startup and
+%% at the IBD-to-steady transition so ETS + RocksDB honours --dbcache).
+-spec set_coins_db_cache_bytes(non_neg_integer()) -> ok.
+set_coins_db_cache_bytes(Bytes) when is_integer(Bytes), Bytes > 0 ->
+    case persistent_term:get(beamchain_db_block_cache, undefined) of
+        undefined ->
+            ok;
+        BlockCache ->
+            ok = rocksdb:set_capacity(BlockCache, Bytes)
+    end.
+
+%% Derive the startup coins block-cache budget in bytes from --dbcache.
+%% Unset --dbcache reproduces ?COINS_DB_CACHE_BYTES (256 MiB) during IBD.
 -spec effective_coins_db_cache_bytes() -> non_neg_integer().
 effective_coins_db_cache_bytes() ->
-    case beamchain_config:dbcache_mb() of
-        undefined -> ?COINS_DB_CACHE_BYTES;
-        N ->
-            Quarter = N div 4,
-            MiB = min(1024, max(64, Quarter)),
-            MiB * 1024 * 1024
-    end.
+    #{rocksdb_mb := MiB} = beamchain_config:dbcache_split_mb(ibd),
+    MiB * 1024 * 1024.
 
 %% @doc Per-column-family RocksDB options (ARCH-2 BC-5): the shared block
 %% cache and a bloom filter, inside block_based_table_options, which is the
@@ -1398,6 +1409,7 @@ init([]) ->
             %% (bypasses gen_server for read-only UTXO lookups and
             %%  direct writes from chainstate/validation processes)
             persistent_term:put(beamchain_db_handle, DbHandle),
+            persistent_term:put(beamchain_db_block_cache, BlockCache),
             persistent_term:put(beamchain_cf_chainstate, ChainstateCF),
             persistent_term:put(beamchain_cf_blocks, BlocksCF),
             persistent_term:put(beamchain_cf_block_idx, BlockIdxCF),
@@ -1968,6 +1980,7 @@ handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, #state{db_handle = undefined}) ->
+    _ = persistent_term:erase(beamchain_db_block_cache),
     ok;
 terminate(_Reason, #state{db_handle = DbHandle, write_fd = WriteFd,
                           blocks_dir = BlocksDir} = State) ->
@@ -1985,6 +1998,7 @@ terminate(_Reason, #state{db_handle = DbHandle, write_fd = WriteFd,
         undefined -> ok;
         _ -> persist_block_index(BlocksDir)
     end,
+    _ = persistent_term:erase(beamchain_db_block_cache),
     rocksdb:close(DbHandle),
     ok.
 

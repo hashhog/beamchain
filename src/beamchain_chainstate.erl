@@ -150,9 +150,12 @@
 %% end.
 -define(ROLL_FORWARD_FLUSH_INTERVAL, 1).
 
-%% Estimated cache entry count threshold (3 million entries ~ 450MB)
-%% Each UTXO entry is roughly 150 bytes on average (key + value + ETS overhead)
+%% Estimated cache entry count ceiling (10M cap during multi-GB IBD) and
+%% per-entry word-heap footprint (~264 B on 64-bit ERTS for key + #utxo{}
+%% in a read_concurrency + write_concurrency set table).
 -define(DEFAULT_MAX_CACHE_ENTRIES, 10000000).
+-define(ESTIMATED_UTXO_ENTRY_BYTES, 264).
+-define(EVICT_CHUNK_SIZE, 512).
 
 %% Post-flush eviction thresholds: evict clean entries when cache exceeds
 %% this many entries, trimming down to the low-water mark.
@@ -868,16 +871,23 @@ do_add_utxo(Txid, Vout, Utxo) ->
     %% 1. If in UTXO_CACHE and NOT fresh -> it came from DB (exists in DB)
     %% 2. If in UTXO_SPENT -> it was in DB, now pending delete (exists in DB)
     %% 3. Only fall through to RocksDB on full cache miss
-    AlreadyInDb = case ets:member(?UTXO_CACHE, Key) of
-        true ->
+    CachedEntry = ets:lookup(?UTXO_CACHE, Key),
+    AlreadyInDb = case CachedEntry of
+        [{Key, _}] ->
             not ets:member(?UTXO_FRESH, Key);
-        false ->
+        [] ->
             case ets:member(?UTXO_SPENT, Key) of
                 true -> true;
                 false -> beamchain_db:has_utxo(Txid, Vout)
             end
     end,
-    ets:insert(?UTXO_CACHE, {Key, detach_spk(Utxo)}),
+    OldOff = case CachedEntry of
+        [{Key, Prev}] -> spk_offheap_bytes(Prev);
+        [] -> 0
+    end,
+    Detached = detach_spk(Utxo),
+    ets:insert(?UTXO_CACHE, {Key, Detached}),
+    adjust_offheap_spk_bytes(spk_offheap_bytes(Detached) - OldOff),
     ets:insert(?UTXO_DIRTY, {Key}),
     case AlreadyInDb of
         true ->
@@ -921,11 +931,18 @@ add_utxo_fresh(Txid, Vout, #utxo{script_pubkey = SPK} = Utxo) ->
             %% Both checks are O(1) ets lookups; no RocksDB probe needed
             %% because do_flush clears ?UTXO_FRESH atomically and the
             %% cache/spent markers carry the provenance.
+            CachedEntry = ets:lookup(?UTXO_CACHE, Key),
             DbResident =
                 ets:member(?UTXO_SPENT, Key) orelse
-                (ets:member(?UTXO_CACHE, Key) andalso
+                (CachedEntry =/= [] andalso
                  not ets:member(?UTXO_FRESH, Key)),
-            ets:insert(?UTXO_CACHE, {Key, detach_spk(Utxo)}),
+            OldOff = case CachedEntry of
+                [{Key, Prev}] -> spk_offheap_bytes(Prev);
+                [] -> 0
+            end,
+            Detached = detach_spk(Utxo),
+            ets:insert(?UTXO_CACHE, {Key, Detached}),
+            adjust_offheap_spk_bytes(spk_offheap_bytes(Detached) - OldOff),
             ets:insert(?UTXO_DIRTY, {Key}),
             case DbResident of
                 true ->
@@ -1000,7 +1017,13 @@ is_coins_writer() ->
 -spec add_utxo_from_disk(binary(), non_neg_integer(), #utxo{}) -> ok.
 add_utxo_from_disk(Txid, Vout, Utxo) ->
     Key = {Txid, Vout},
-    ets:insert(?UTXO_CACHE, {Key, Utxo}),
+    OldOff = case ets:lookup(?UTXO_CACHE, Key) of
+        [{Key, Prev}] -> spk_offheap_bytes(Prev);
+        [] -> 0
+    end,
+    Detached = detach_spk(Utxo),
+    ets:insert(?UTXO_CACHE, {Key, Detached}),
+    adjust_offheap_spk_bytes(spk_offheap_bytes(Detached) - OldOff),
     %% Not dirty (matches what's in RocksDB), not fresh (exists in RocksDB)
     ok.
 
@@ -1028,6 +1051,7 @@ spend_utxo(Txid, Vout) ->
                 false -> ets:insert(?UTXO_SPENT, {Key})
             end,
             ets:delete(?UTXO_CACHE, Key),
+            adjust_offheap_spk_bytes(-spk_offheap_bytes(Utxo)),
             %% Test seam (inert in production: one persistent_term:get):
             %% the F0 reproducer runs a concurrent reader here.
             _ = beamchain_fault:fire(coins_spend_window, [Key]),
@@ -1104,6 +1128,10 @@ init_chainstate(Role, SnapshotData) ->
                                        {write_concurrency, true}]),
             ensure_table(?CHAIN_META, [set, public, named_table,
                                        {read_concurrency, true}]),
+            case ets:info(?UTXO_CACHE, size) of
+                0 -> reset_offheap_spk_bytes();
+                _ -> ok
+            end,
             put_ibd_flag(true);
         _ ->
             %% Snapshot and background chainstates reuse the main ETS tables
@@ -1168,13 +1196,24 @@ init_chainstate(Role, SnapshotData) ->
         _ -> publish_mtp(TipHash, MTPTimestamps)
     end,
 
-    %% Start with large cache for IBD, shrink when caught up. The IBD ETS
-    %% byte budget is the dbcache total minus the RocksDB coins-block-cache
-    %% portion; with --dbcache unset it reproduces the historical literal
-    %% (?IBD_MAX_CACHE_MB). PERF-ONLY (see _classB-beamchain-plan §6).
-    MaxCacheMB = ibd_ets_budget_mb(),
-    logger:info("chainstate (~p): initialized at height ~B (cache ~BMB)",
-                [Role, TipHeight, MaxCacheMB]),
+    %% Start with the IBD dbcache split (4096 MiB default = 3840 ETS + 256
+    %% RocksDB when --dbcache is omitted, or the operator's --dbcache split),
+    %% then transition to steady-state (450 MiB default = 338 ETS + 112
+    %% RocksDB, or --dbcache) once caught up.
+    #{total_mb := IbdTotalMB,
+      ets_mb := MaxCacheMB,
+      rocksdb_mb := IbdRocksMB,
+      configured := DbCacheConfigured} = beamchain_config:dbcache_split_mb(ibd),
+    MaxCacheBytes = MaxCacheMB * 1024 * 1024,
+    MaxCacheEntries = ets_max_cache_entries(MaxCacheBytes),
+    case Role of
+        background -> ok;
+        _ -> beamchain_db:set_coins_db_cache_bytes(IbdRocksMB * 1024 * 1024)
+    end,
+    logger:info("chainstate (~p): initialized at height ~B; effective dbcache cap "
+                "~B MiB (ETS ~B MiB / ~B max entries + RocksDB ~B MiB, ~s)",
+                [Role, TipHeight, IbdTotalMB, MaxCacheMB, MaxCacheEntries,
+                 IbdRocksMB, dbcache_source_label(DbCacheConfigured, ibd)]),
 
     State0 = #state{
         tip_hash = TipHash,
@@ -1182,8 +1221,8 @@ init_chainstate(Role, SnapshotData) ->
         mtp_timestamps = MTPTimestamps,
         params = Params,
         blocks_since_flush = 0,
-        max_cache_bytes = MaxCacheMB * 1024 * 1024,
-        max_cache_entries = ibd_max_cache_entries(MaxCacheMB),
+        max_cache_bytes = MaxCacheBytes,
+        max_cache_entries = MaxCacheEntries,
         cache_usage_bytes = 0,
         ibd = true,
         chainstate_role = Role,
@@ -1238,7 +1277,16 @@ init_chainstate(Role, SnapshotData) ->
         _ ->
             State0
     end,
-    {ok, State1}.
+    StateFinal = case Role of
+        main ->
+            %% If the loaded tip is already within Core's 24h IBD window and
+            %% no roll-forward block ran do_connect_block, latch ibd=false and
+            %% apply the post-IBD steady-state cap right at boot.
+            maybe_check_ibd(State1, false);
+        _ ->
+            State1
+    end,
+    {ok, StateFinal}.
 
 %% roll_forward_from_disk/1 — re-connect block bodies persisted ahead of the
 %% loaded (flushed) chain tip, one height at a time, through do_connect_block.
@@ -1386,7 +1434,12 @@ handle_call(wipe_chainstate, _From, State) ->
     ets:delete_all_objects(?UTXO_FRESH),
     ets:delete_all_objects(?UTXO_SPENT),
     ets:delete_all_objects(?CHAIN_META),
+    reset_offheap_spk_bytes(),
     put_ibd_flag(true),
+    #{ets_mb := WipeEtsMB,
+      rocksdb_mb := WipeRocksMB} = beamchain_config:dbcache_split_mb(ibd),
+    WipeEtsBytes = WipeEtsMB * 1024 * 1024,
+    beamchain_db:set_coins_db_cache_bytes(WipeRocksMB * 1024 * 1024),
     %% Clear all UTXO entries from RocksDB to prevent stale UTXOs
     %% from causing BIP30 false positives on resync. Previously only
     %% ETS caches were cleared, but has_utxo/get_utxo fall through
@@ -1404,7 +1457,10 @@ handle_call(wipe_chainstate, _From, State) ->
         tip_hash = undefined,
         tip_height = -1,
         blocks_since_flush = 0,
-        mtp_timestamps = []
+        mtp_timestamps = [],
+        ibd = true,
+        max_cache_bytes = WipeEtsBytes,
+        max_cache_entries = ets_max_cache_entries(WipeEtsBytes)
     },
     {reply, ok, State2};
 
@@ -2068,33 +2124,52 @@ update_mtp_connect(Timestamp, Timestamps) ->
     end.
 
 %% Check if we've left IBD based on the tip timestamp.
-maybe_check_ibd(#state{mtp_timestamps = []} = State) ->
+maybe_check_ibd(State) ->
+    maybe_check_ibd(State, true).
+
+maybe_check_ibd(#state{mtp_timestamps = []} = State, _FlushOnExit) ->
     State;
-maybe_check_ibd(#state{ibd = true, mtp_timestamps = Ts} = State) ->
+maybe_check_ibd(#state{ibd = true, mtp_timestamps = Ts} = State, FlushOnExit) ->
     Latest = lists:last(Ts),
     Now = erlang:system_time(second),
     %% Match Bitcoin Core's DEFAULT_MAX_TIP_AGE (86400s = 24h).
-    %% Once we cross this threshold, latch ibd=false permanently.
+    %% Once we cross this threshold, latch ibd=false permanently and shrink
+    %% ETS + shared RocksDB LRU so their sum honours --dbcache (450 MiB default).
     case (Now - Latest) < 86400 of
         true ->
-            logger:info("chainstate: leaving IBD at height ~B, "
-                        "shrinking cache to ~BMB (~B max entries)",
-                        [State#state.tip_height, ?DEFAULT_MAX_CACHE_MB,
-                         ?DEFAULT_MAX_CACHE_ENTRIES]),
-            %% Flush and shrink cache for normal operation
+            #{total_mb := TotalMB,
+              ets_mb := EtsMB,
+              rocksdb_mb := RocksMB,
+              configured := Configured} = beamchain_config:dbcache_split_mb(steady),
+            EtsBytes = EtsMB * 1024 * 1024,
+            RocksBytes = RocksMB * 1024 * 1024,
+            MaxEntries = ets_max_cache_entries(EtsBytes),
+            logger:info("chainstate: leaving IBD at height ~B; effective "
+                        "steady-state dbcache cap ~B MiB (ETS ~B MiB / "
+                        "~B max entries + RocksDB ~B MiB, ~s)",
+                        [State#state.tip_height, TotalMB, EtsMB,
+                         MaxEntries, RocksMB,
+                         dbcache_source_label(Configured, steady)]),
             put_ibd_flag(false),
-            State2 = do_flush(State),
+            State2 = case FlushOnExit of
+                true  -> do_flush(State);
+                false -> State
+            end,
+            case State2#state.chainstate_role of
+                background -> ok;
+                _ -> beamchain_db:set_coins_db_cache_bytes(RocksBytes)
+            end,
             State3 = State2#state{
                 ibd = false,
-                max_cache_bytes = ?DEFAULT_MAX_CACHE_MB * 1024 * 1024,
-                max_cache_entries = ?DEFAULT_MAX_CACHE_ENTRIES
+                max_cache_bytes = EtsBytes,
+                max_cache_entries = MaxEntries
             },
             maybe_evict_cache(State3),
             State3;
         false ->
             State
     end;
-maybe_check_ibd(State) ->
+maybe_check_ibd(State, _FlushOnExit) ->
     State.
 
 %%% ===================================================================
@@ -3196,6 +3271,7 @@ do_reorganize_flushed(NewBlocks, Snapshot, State, StateFlushed) ->
                             %% Step 5: ONE final atomic commit.
                             State4 = State3#state{reorg_in_progress = false},
                             State5 = do_flush(State4),
+                            State5a = maybe_check_ibd(State5, false),
                             %% Step 5b: Core ConnectTip -> removeForBlock for
                             %% every connected block, then
                             %% MaybeUpdateMempoolForReorg -- here, inside the
@@ -3203,7 +3279,7 @@ do_reorganize_flushed(NewBlocks, Snapshot, State, StateFlushed) ->
                             %% the new tip before any caller sees the reorg.
                             State6 = finish_reorg_mempool(NewBlocks,
                                                           DisconnectedTxs,
-                                                          State5),
+                                                          State5a),
                             {ok, State6, DisconnectedTxs};
                         {error, ConnectErr, FailedHash} ->
                             {error, {reorg_connect_failed, ConnectErr},
@@ -3281,6 +3357,7 @@ rollback_reorg(Snapshot, OriginalState) ->
     %% them surgically, drop the cache entirely. Subsequent reads will
     %% reload from RocksDB which still holds the pre-reorg state.
     ets:delete_all_objects(?UTXO_CACHE),
+    reset_offheap_spk_bytes(),
     ets:delete_all_objects(?UTXO_DIRTY),
     ets:delete_all_objects(?UTXO_FRESH),
     ets:delete_all_objects(?UTXO_SPENT),
@@ -3451,41 +3528,15 @@ hash_hex(_) -> "???".
 %%% Internal: UTXO cache flush
 %%% ===================================================================
 
-%% PERF-ONLY dbcache sizing (CORE-PARITY-AUDIT/_classB-beamchain-plan-2026-06-22.md).
-%% These derive the IBD ETS budget from the operator's --dbcache total, or
-%% fall back to the historical compile-time literals when --dbcache is unset.
-%% None of this affects validation results — only flush cadence / RSS.
+%% Entry-count flush/eviction trigger scaled to the ETS byte budget
+%% (~264 B/entry on 64-bit ERTS), capped at ?DEFAULT_MAX_CACHE_ENTRIES.
+ets_max_cache_entries(EtsBytes) ->
+    max(1, min(?DEFAULT_MAX_CACHE_ENTRIES,
+               EtsBytes div ?ESTIMATED_UTXO_ENTRY_BYTES)).
 
-%% RocksDB coins block-cache portion of the dbcache budget, in MiB.
-%% Kept in sync with beamchain_db:effective_coins_db_cache_bytes/0 (same formula).
--define(DBCACHE_ROCKSDB_DEFAULT_MB, 256).   %% == legacy COINS_DB_CACHE_BYTES
-
-dbcache_rocksdb_mb() ->
-    case beamchain_config:dbcache_mb() of
-        undefined -> ?DBCACHE_ROCKSDB_DEFAULT_MB;
-        N ->
-            Quarter = N div 4,
-            min(1024, max(64, Quarter))
-    end.
-
-%% IBD ETS flush byte budget, in MiB = dbcache total minus the RocksDB
-%% portion. Unset --dbcache reproduces ?IBD_MAX_CACHE_MB (4096).
-ibd_ets_budget_mb() ->
-    case beamchain_config:dbcache_mb() of
-        undefined -> ?IBD_MAX_CACHE_MB;
-        N ->
-            Ets = N - dbcache_rocksdb_mb(),
-            max(64, Ets)   %% never let the ETS budget collapse below 64 MiB
-    end.
-
-%% Entry-count flush trigger scaled to the ETS byte budget (~150 B/entry,
-%% per the DEFAULT_MAX_CACHE_ENTRIES comment at line 106). Unset --dbcache
-%% reproduces ?DEFAULT_MAX_CACHE_ENTRIES (10M).
-ibd_max_cache_entries(EtsBudgetMB) ->
-    case beamchain_config:dbcache_mb() of
-        undefined -> ?DEFAULT_MAX_CACHE_ENTRIES;
-        _ -> (EtsBudgetMB * 1024 * 1024) div 150
-    end.
+dbcache_source_label(true, _Phase) -> "configured --dbcache";
+dbcache_source_label(false, ibd) -> "default IBD";
+dbcache_source_label(false, steady) -> "default post-IBD".
 
 %% Decide whether to flush based on IBD interval, entry count, or memory size.
 maybe_flush(#state{ibd = true, blocks_since_flush = N,
@@ -3856,27 +3907,36 @@ skip_entries(Key, 0) -> Key;
 skip_entries(Key, N) ->
     skip_entries(ets:next(?UTXO_CACHE, Key), N - 1).
 
-%% Trim the clean UTXO cache to the configured budget. Previously eviction
-%% only fired at 8M entries, so a 32-entry / 64KiB test budget (or a
-%% MemoryMax-constrained --dbcache) never shrank the working set: flush
-%% wrote the tip but left every coin in ETS. Core's CoinsTip().Flush()
-%% drops the cache; we keep a 75% residency window for hit rate.
-maybe_evict_cache(#state{max_cache_entries = MaxEntries}) ->
-    Size = ets:info(?UTXO_CACHE, size),
-    Over = Size > MaxEntries orelse Size > ?EVICT_HIGH_WATER,
-    case Over of
+%% Trim the clean UTXO cache to the configured entry AND byte budget.
+%% Enforces both max_cache_entries and max_cache_bytes (targeting a 75%
+%% residency window). Evicts in bounded ?EVICT_CHUNK_SIZE safe_fixtable/2
+%% batches, unfixing after each chunk so ERTS immediately frees deleted
+%% HashDbTerms (and bounds transient fixdel nodes to <= 8 KiB) before
+%% cache_memory_usage/0 is re-sampled.
+maybe_evict_cache(#state{max_cache_bytes = MaxBytes,
+                         max_cache_entries = MaxEntries}) ->
+    Size0 = ets:info(?UTXO_CACHE, size),
+    Mem0 = cache_memory_usage(),
+    OverEntries = Size0 > MaxEntries orelse Size0 > ?EVICT_HIGH_WATER,
+    OverBytes = Size0 > 0 andalso Mem0 > MaxBytes,
+    case OverEntries orelse OverBytes of
         true ->
-            TargetEntries = max(1, min(MaxEntries * 3 div 4,
-                                       ?EVICT_LOW_WATER)),
-            Evicted = evict_until(ets:first(?UTXO_CACHE),
-                                  TargetEntries, 0),
+            TargetEntries = case OverEntries of
+                true ->
+                    max(1, min(MaxEntries * 3 div 4, ?EVICT_LOW_WATER));
+                false ->
+                    Size0
+            end,
+            TargetBytes = MaxBytes * 3 div 4,
+            Evicted = evict_chunks(TargetEntries, TargetBytes,
+                                   OverEntries, OverBytes, 0),
             case Evicted of
                 0 ->
                     ok;
                 _ ->
                     logger:info("chainstate: evicted ~B clean UTXO cache "
                                 "entries (~B -> ~B, ~.1fMB)",
-                                [Evicted, Size,
+                                [Evicted, Size0,
                                  ets:info(?UTXO_CACHE, size),
                                  cache_memory_usage() / 1024 / 1024])
             end;
@@ -3884,21 +3944,54 @@ maybe_evict_cache(#state{max_cache_entries = MaxEntries}) ->
             ok
     end.
 
-evict_until('$end_of_table', _TargetEntries, Count) ->
-    Count;
-evict_until(Key, TargetEntries, Count) ->
+evict_chunks(TargetEntries, TargetBytes, OverEntries, OverBytes, TotalEvicted) ->
     Size = ets:info(?UTXO_CACHE, size),
-    case Size =< TargetEntries of
+    EntriesDone = (not OverEntries) orelse Size =< TargetEntries,
+    BytesDone = (not OverBytes) orelse Size =:= 0
+                orelse cache_memory_usage() =< TargetBytes,
+    case EntriesDone andalso BytesDone of
         true ->
-            Count;
+            TotalEvicted;
         false ->
-            Next = ets:next(?UTXO_CACHE, Key),
-            case ets:member(?UTXO_DIRTY, Key) of
-                true ->
-                    evict_until(Next, TargetEntries, Count);
-                false ->
-                    ets:delete(?UTXO_CACHE, Key),
-                    evict_until(Next, TargetEntries, Count + 1)
+            MaxStep = case {EntriesDone, OverBytes} of
+                {false, false} ->
+                    min(?EVICT_CHUNK_SIZE, max(1, Size - TargetEntries));
+                _ ->
+                    ?EVICT_CHUNK_SIZE
+            end,
+            ets:safe_fixtable(?UTXO_CACHE, true),
+            ChunkEvicted =
+                try
+                    evict_chunk_step(ets:first(?UTXO_CACHE), MaxStep, 0)
+                after
+                    ets:safe_fixtable(?UTXO_CACHE, false)
+                end,
+            case ChunkEvicted of
+                0 ->
+                    TotalEvicted;
+                _ ->
+                    evict_chunks(TargetEntries, TargetBytes,
+                                 OverEntries, OverBytes,
+                                 TotalEvicted + ChunkEvicted)
+            end
+    end.
+
+evict_chunk_step('$end_of_table', _Remaining, Deleted) ->
+    Deleted;
+evict_chunk_step(_Key, 0, Deleted) ->
+    Deleted;
+evict_chunk_step(Key, Remaining, Deleted) ->
+    Next = ets:next(?UTXO_CACHE, Key),
+    case ets:member(?UTXO_DIRTY, Key) of
+        true ->
+            evict_chunk_step(Next, Remaining, Deleted);
+        false ->
+            case ets:take(?UTXO_CACHE, Key) of
+                [{Key, Utxo}] ->
+                    adjust_offheap_spk_bytes(-spk_offheap_bytes(Utxo)),
+                    evict_chunk_step(Next, Remaining - 1, Deleted + 1);
+                [] ->
+                    evict_chunk_step(Next, Remaining, Deleted)
             end
     end.
 
@@ -3930,7 +4023,9 @@ cache_stats() ->
     }.
 
 %% @doc Get approximate cache memory usage in bytes.
-%% Uses ETS memory info * word size for accurate estimate.
+%% Uses ETS memory info * word size plus tracked off-heap refc scriptPubKey
+%% bytes (binaries > ?ONHEAP_BIN_LIMIT live in ERTS binary_alloc, outside
+%% ets:info(T, memory)).
 -spec cache_memory_usage() -> non_neg_integer().
 cache_memory_usage() ->
     WordSize = erlang:system_info(wordsize),
@@ -3938,7 +4033,47 @@ cache_memory_usage() ->
     DirtyMem = ets:info(?UTXO_DIRTY, memory) * WordSize,
     FreshMem = ets:info(?UTXO_FRESH, memory) * WordSize,
     SpentMem = ets:info(?UTXO_SPENT, memory) * WordSize,
-    CacheMem + DirtyMem + FreshMem + SpentMem.
+    CacheMem + DirtyMem + FreshMem + SpentMem + offheap_spk_bytes().
+
+spk_offheap_bytes(#utxo{script_pubkey = SPK})
+  when byte_size(SPK) > ?ONHEAP_BIN_LIMIT ->
+    byte_size(SPK);
+spk_offheap_bytes(_) ->
+    0.
+
+adjust_offheap_spk_bytes(0) ->
+    ok;
+adjust_offheap_spk_bytes(Delta) ->
+    case ets:info(?CHAIN_META) of
+        undefined -> ok;
+        _ ->
+            _ = ets:update_counter(?CHAIN_META, offheap_spk_bytes,
+                                   Delta, {offheap_spk_bytes, 0}),
+            ok
+    end.
+
+reset_offheap_spk_bytes() ->
+    case ets:info(?CHAIN_META) of
+        undefined -> ok;
+        _ ->
+            ets:insert(?CHAIN_META, {offheap_spk_bytes, 0}),
+            ok
+    end.
+
+offheap_spk_bytes() ->
+    case ets:info(?UTXO_CACHE, size) of
+        0 -> 0;
+        undefined -> 0;
+        _ ->
+            case ets:info(?CHAIN_META) of
+                undefined -> 0;
+                _ ->
+                    case ets:lookup(?CHAIN_META, offheap_spk_bytes) of
+                        [{offheap_spk_bytes, N}] when is_integer(N), N > 0 -> N;
+                        _ -> 0
+                    end
+            end
+    end.
 
 %%% ===================================================================
 %%% Internal: MTP computation
@@ -4077,6 +4212,7 @@ do_load_snapshot_parse(Path, State, Network, NetworkMagic, BaseHash, BaseHeight)
     %% The previous load_snapshot_validated/3 returned a `coins` list of
     %% every UTXO; that is the 8G HIT_CAP. Do not restore it here.
     ets:delete_all_objects(?UTXO_CACHE),
+    reset_offheap_spk_bytes(),
     ets:delete_all_objects(?UTXO_DIRTY),
     ets:delete_all_objects(?UTXO_FRESH),
     ets:delete_all_objects(?UTXO_SPENT),
@@ -4181,12 +4317,15 @@ finish_snapshot_load(State, Network, BaseHash, BaseHeight, NumCoins) ->
 %% via snapshot_import_group/3 and does not call this.
 populate_utxo_cache_from_snapshot(Coins) ->
     ets:delete_all_objects(?UTXO_CACHE),
+    reset_offheap_spk_bytes(),
     ets:delete_all_objects(?UTXO_DIRTY),
     ets:delete_all_objects(?UTXO_FRESH),
     ets:delete_all_objects(?UTXO_SPENT),
     lists:foreach(fun({Txid, Vout, Utxo}) ->
         Key = {Txid, Vout},
-        ets:insert(?UTXO_CACHE, {Key, detach_spk(Utxo)}),
+        Detached = detach_spk(Utxo),
+        ets:insert(?UTXO_CACHE, {Key, Detached}),
+        adjust_offheap_spk_bytes(spk_offheap_bytes(Detached)),
         ets:insert(?UTXO_DIRTY, {Key}),
         ets:insert(?UTXO_FRESH, {Key})
     end, Coins),

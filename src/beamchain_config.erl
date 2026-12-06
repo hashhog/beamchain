@@ -26,6 +26,7 @@
          prune_target/0,
          prune_manual_mode/0,
          dbcache_mb/0,
+         dbcache_split_mb/1,
          maxmempool_bytes/0,
          mempool_full_rbf/0,
          txreconciliation/0,
@@ -304,18 +305,23 @@ prune_target_raw() ->
             end
     end.
 
-%% @doc Operator-requested total UTXO dbcache budget in MiB, or `undefined`
-%% when unset (caller then keeps its compile-time default). Mirrors Bitcoin
-%% Core's -dbcache. Precedence: BEAMCHAIN_DBCACHE env var (set by --dbcache via
+%% Core MIN_DB_CACHE (node/caches.h:16), DEFAULT_KERNEL_CACHE (kernel/caches.h:13),
+%% and beamchain's default IBD budget when --dbcache is omitted.
+-define(MIN_DBCACHE_MB, 4).
+-define(DEFAULT_DBCACHE_MB, 450).
+-define(IBD_DBCACHE_MB, 4096).
+-define(IBD_ROCKSDB_DEFAULT_MB, 256).
+
+%% @doc Operator-requested total UTXO + RocksDB dbcache budget in MiB, clamped
+%% up to Core's 4 MiB MIN_DB_CACHE floor, or `undefined` when unset (caller
+%% then uses phase defaults via dbcache_split_mb/1). Precedence:
+%% BEAMCHAIN_DBCACHE env var (set by --dbcache / -dbcache via
 %% beamchain_cli:apply_opts/1) > config-file `dbcache=<mb>` > undefined.
-%% PERF-ONLY: sizes caches in front of the authoritative RocksDB coins store;
-%% does not change any validation result (see
-%% CORE-PARITY-AUDIT/_classB-beamchain-plan-2026-06-22.md §6).
--spec dbcache_mb() -> non_neg_integer() | undefined.
+-spec dbcache_mb() -> pos_integer() | undefined.
 dbcache_mb() ->
     Parse = fun(S) ->
-        case catch list_to_integer(S) of
-            N when is_integer(N), N > 0 -> N;
+        case catch list_to_integer(string:trim(S)) of
+            N when is_integer(N) -> max(?MIN_DBCACHE_MB, N);
             _ -> undefined
         end
     end,
@@ -324,12 +330,45 @@ dbcache_mb() ->
             case get(dbcache, undefined) of
                 undefined -> undefined;
                 S when is_list(S) -> Parse(S);
-                N when is_integer(N), N > 0 -> N;
+                B when is_binary(B) -> Parse(binary_to_list(B));
+                N when is_integer(N) -> max(?MIN_DBCACHE_MB, N);
                 _ -> undefined
             end;
         S ->
             Parse(S)
     end.
+
+%% @doc Split the effective total dbcache budget (in MiB) between the ETS UTXO
+%% cache and the shared RocksDB LRU block cache for `Phase` (`ibd` or `steady`).
+%% Guarantees `ets_mb + rocksdb_mb =:= total_mb` for every configured value and
+%% for both omitted-flag defaults (4096 MiB during IBD, 450 MiB post-IBD).
+-spec dbcache_split_mb(ibd | steady) ->
+    #{total_mb := pos_integer(),
+      ets_mb := pos_integer(),
+      rocksdb_mb := pos_integer(),
+      configured := boolean()}.
+dbcache_split_mb(Phase) when Phase =:= ibd; Phase =:= steady ->
+    case {dbcache_mb(), Phase} of
+        {undefined, ibd} ->
+            Total = ?IBD_DBCACHE_MB,
+            Rocks = ?IBD_ROCKSDB_DEFAULT_MB,
+            #{total_mb => Total,
+              ets_mb => Total - Rocks,
+              rocksdb_mb => Rocks,
+              configured => false};
+        {undefined, steady} ->
+            split_total_dbcache_mb(?DEFAULT_DBCACHE_MB, false);
+        {N, _} ->
+            split_total_dbcache_mb(N, true)
+    end.
+
+split_total_dbcache_mb(Total0, Configured) ->
+    Total = max(?MIN_DBCACHE_MB, Total0),
+    Rocks = min(1024, max(1, Total div 4)),
+    #{total_mb => Total,
+      ets_mb => Total - Rocks,
+      rocksdb_mb => Rocks,
+      configured => Configured}.
 
 %% @doc Core `-maxmempool=<MB>` as bytes. Core node/mempool_args.cpp:
 %% max_size_bytes = MB * 1'000'000 (DEFAULT_MAX_MEMPOOL_SIZE_MB = 300).

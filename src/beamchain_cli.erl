@@ -406,6 +406,10 @@ parse_args(["--dbcache", Value | Rest], Cmd, Opts) ->
     parse_args(Rest, Cmd, Opts#{dbcache => parse_dbcache_arg(Value)});
 parse_args(["--dbcache=" ++ Value | Rest], Cmd, Opts) ->
     parse_args(Rest, Cmd, Opts#{dbcache => parse_dbcache_arg(Value)});
+parse_args(["-dbcache", Value | Rest], Cmd, Opts) ->
+    parse_args(Rest, Cmd, Opts#{dbcache => parse_dbcache_arg(Value)});
+parse_args(["-dbcache=" ++ Value | Rest], Cmd, Opts) ->
+    parse_args(Rest, Cmd, Opts#{dbcache => parse_dbcache_arg(Value)});
 
 %% --par=<n> / -par=<n>: script verification threads. Core init.cpp:513.
 %% 0 = auto = every dirty-CPU scheduler; >0 = that many workers; <0 =
@@ -511,8 +515,8 @@ print_usage() ->
         "  --coinstatsindex[=n] per-height UTXO-set commitment index for~n"
         "                    gettxoutsetinfo at historical heights~n"
         "                    (0=off default, 1=on; mirrors Core -coinstatsindex)~n"
-        "  --dbcache=<MiB>   Total UTXO cache budget in MiB (default 4096 IBD /~n"
-        "                    256 RocksDB block cache). Performance only.~n"
+        "  --dbcache=<MiB>   Total UTXO + RocksDB block-cache cap in MiB~n"
+        "                    (min 4; default 4096 IBD, 450 post-IBD).~n"
         "  --par=<n>         script verification threads (0=auto=every core,~n"
         "                    <0=leave that many cores free, default 0;~n"
         "                    Core -par). Cap 32.~n"
@@ -1155,15 +1159,15 @@ parse_index_bool(V) ->
         _ -> 0
     end.
 
-%% Parse a --dbcache MiB value; soft-warn + ignore on a non-positive / garbage
-%% value (falls back to the compile-time default, default-preserving).
+%% Parse a --dbcache MiB value; integers below Core's 4 MiB MIN_DB_CACHE floor
+%% clamp to 4 MiB, and non-integer garbage soft-warns + ignores.
 parse_dbcache_arg(Value) ->
-    case catch list_to_integer(Value) of
-        N when is_integer(N), N > 0 -> N;
+    case catch list_to_integer(string:trim(Value)) of
+        N when is_integer(N) -> max(4, N);
         _ ->
             io:format(standard_error,
-                      "warning: --dbcache=~s ignored (expected a positive "
-                      "integer MiB)~n", [Value]),
+                      "warning: --dbcache=~s ignored (expected an integer "
+                      "MiB)~n", [Value]),
             undefined
     end.
 
