@@ -142,7 +142,10 @@ tip_cmpctblock_sync_test_() ->
                  fun() -> get_available_peers_prefers_outbound(T) end} end,
       fun(T) -> {"stale downloaded entries below next_to_validate are pruned "
                  "and do not keep watchdog stuck",
-                 fun() -> stale_downloaded_entries_pruned_and_unstick(T) end} end]}.
+                 fun() -> stale_downloaded_entries_pruned_and_unstick(T) end} end,
+      fun(T) -> {"syncing ignores unsolicited cmpctblock whose hash differs "
+                 "from header chain at queued height",
+                 fun() -> unsolicited_cmpctblock_wrong_hash_at_queued_height(T) end} end]}.
 
 %%% ===================================================================
 %%% (a) Unsolicited partial / error cmpctblock fallback
@@ -372,6 +375,96 @@ stale_downloaded_entries_pruned_and_unstick(Tab) ->
     }),
     S3 = beamchain_block_sync:admit_downloaded(S2, 100, mk_block(100)),
     ?assertEqual(#{}, beamchain_block_sync:test_get(downloaded, S3)).
+
+unsolicited_cmpctblock_wrong_hash_at_queued_height(Tab) ->
+    %% Header chain has height_hash(101) and height_hash(102); 101 and 102 are
+    %% queued and not in flight. An unsolicited partial cmpctblock arrives with
+    %% a different hash at height 101 (parent = tip 100) and another beyond
+    %% target_height at 103 (parent = indexed 102). Neither may register,
+    %% dequeue 101, or raise target_height; a subsequent invalid or valid body
+    %% for the fork hash neither connects nor sets status = idle; and the queue
+    %% continues to request the header-chain hash at 101.
+    ets:insert(Tab, {header_tip, 102}),
+    ok = meck:expect(beamchain_compact_block, try_reconstruct,
+                     fun(_, _) -> {partial, ps} end),
+    ok = meck:expect(beamchain_chainstate, invalid_block_found,
+                     fun(_) -> ok end),
+    ok = meck:expect(beamchain_header_sync, invalid_block_found,
+                     fun(_, _, _) -> ok end),
+
+    ForkHash101 = <<16#bad101:256>>,
+    ForkHeader101 = (mk_header(101))#block_header{merkle_root = ForkHash101},
+    ForkCmpct101 = #{header => ForkHeader101, nonce => 0,
+                     short_ids => [<<1:48>>], prefilled_txns => []},
+    InvalidForkBlock101 = #block{header = ForkHeader101, transactions = []},
+    ValidForkBlock101 = #block{header = ForkHeader101,
+                               transactions = [#transaction{}]},
+
+    ForkHash103 = <<16#bad103:256>>,
+    ForkHeader103 = (mk_header(103))#block_header{merkle_root = ForkHash103},
+    ForkCmpct103 = #{header => ForkHeader103, nonce => 0,
+                     short_ids => [<<1:48>>], prefilled_txns => []},
+
+    ok = meck:expect(beamchain_validation, check_block,
+        fun(#block{header = #block_header{merkle_root = MR},
+                   transactions = []}, _) when MR =:= ForkHash101 ->
+                {error, no_transactions};
+           (_, _) ->
+                ok
+        end),
+
+    P1 = new_peer(Tab),
+    S0 = beamchain_block_sync:test_state(#{
+        status           => syncing,
+        next_to_validate => 101,
+        target_height    => 102,
+        download_queue   => [101, 102],
+        in_flight        => #{},
+        hash_to_height   => #{},
+        downloaded       => #{},
+        peers            => #{P1 => #{start_height => 102,
+                                      direction => outbound}},
+        peer_stats       => #{P1 => 0}
+    }),
+
+    {noreply, S1} = beamchain_block_sync:handle_cast(
+                      {cmpctblock, P1, ForkCmpct101}, S0),
+    {noreply, S1b} = beamchain_block_sync:handle_cast(
+                       {cmpctblock, P1, ForkCmpct103}, S1),
+
+    %% Delivering a consensus-invalid body for ForkHash101 must neither connect
+    %% nor trigger invalid_block_found (which would set status = idle and clear
+    %% download_queue).
+    {noreply, S2} = beamchain_block_sync:handle_cast(
+                      {block, P1, InvalidForkBlock101}, S1b),
+    ?assertEqual(syncing, beamchain_block_sync:test_get(status, S2)),
+    ?assertMatch([{tip, {_, 100}}], ets:lookup(Tab, tip)),
+    ?assertNot(meck:called(beamchain_chainstate, invalid_block_found, '_')),
+
+    %% A valid-looking fork body for ForkHash101 must not connect either.
+    {noreply, S3} = beamchain_block_sync:handle_cast(
+                      {block, P1, ValidForkBlock101}, S2),
+    ?assertEqual(syncing, beamchain_block_sync:test_get(status, S3)),
+    ?assertMatch([{tip, {_, 100}}], ets:lookup(Tab, tip)),
+
+    %% Queue, in_flight, hash_to_height, target_height and getdata stay clean.
+    ?assertEqual([101, 102], beamchain_block_sync:test_get(download_queue, S3)),
+    ?assertEqual(#{}, beamchain_block_sync:test_get(in_flight, S3)),
+    ?assertEqual(#{}, beamchain_block_sync:test_get(hash_to_height, S3)),
+    ?assertEqual(102, beamchain_block_sync:test_get(target_height, S3)),
+    ?assertEqual([], getdata_calls(Tab)),
+
+    %% Filling the pipeline requests the header-chain hashes [101, 102] and
+    %% connects them cleanly to completion.
+    {noreply, S4} = beamchain_block_sync:handle_info(continue_validation, S3),
+    ?assertEqual([{P1, [height_hash(101), height_hash(102)]}],
+                 getdata_calls(Tab)),
+    {noreply, S5} = beamchain_block_sync:handle_cast(
+                      {block, P1, mk_block(101)}, S4),
+    {noreply, S6} = beamchain_block_sync:handle_cast(
+                      {block, P1, mk_block(102)}, S5),
+    ?assertMatch([{tip, {_, 102}}], ets:lookup(Tab, tip)),
+    ?assertEqual(complete, beamchain_block_sync:test_get(status, S6)).
 
 %%% ===================================================================
 %%% Helpers

@@ -2865,15 +2865,21 @@ handle_cmpctblock_received(Peer, CmpctBlock, State) ->
 %% 31 minutes, 3 blocks, no announcement reached header_sync).
 do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State0) ->
     #{header := Header} = CmpctBlock,
+    PrevHash = Header#block_header.prev_hash,
     %% (1) The header goes to header_sync first (Core ProcessNewBlockHeaders):
     %% if it extends our header chain it is stored and block download
     %% follows through the normal path, whatever the body does here.
     _ = (catch beamchain_header_sync:handle_headers(Peer, [Header])),
-    ResolvedHeight = resolve_unsolicited_cmpct_height(
-                         BlockHash, Header#block_header.prev_hash),
+    ResolvedHeight = resolve_unsolicited_cmpct_height(BlockHash, PrevHash),
     State = case ResolvedHeight of
         {ok, H0} ->
-            State0#state{peers = bump_peer_height(Peer, H0, State0#state.peers)};
+            case (catch header_chain_hash(H0)) =:= {ok, BlockHash} of
+                true ->
+                    State0#state{peers = bump_peer_height(Peer, H0,
+                                                          State0#state.peers)};
+                false ->
+                    State0
+            end;
         unknown ->
             State0
     end,
@@ -2893,29 +2899,30 @@ do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State0) ->
                         false -> StateC
                     end;
                 {partial, _PartialState} ->
-                    %% (2) Never drop it: register BlockHash -> Height in
-                    %% hash_to_height (and in_flight) before requesting the
-                    %% full block from the announcer so a syncing arrival is
-                    %% not ignored. Still deferred:
+                    %% (2) Never drop it when eligible: register BlockHash ->
+                    %% Height in hash_to_height (and in_flight) before
+                    %% requesting the full block from the announcer so a
+                    %% syncing arrival is not ignored. Still deferred:
                     %% optimistic reconstruction of a block already in
                     %% flight from another peer (Core
                     %% net_processing.cpp:4641-4653, audit G11).
                     logger:info("block_sync: unsolicited cmpctblock ~s from "
-                                "~p missing txs -- requesting the full block",
+                                "~p missing txs -- checking full-block "
+                                "fallback",
                                 [hash_hex(BlockHash), Peer]),
-                    request_unsolicited_full_block(Peer, BlockHash,
+                    request_unsolicited_full_block(Peer, BlockHash, PrevHash,
                                                    ResolvedHeight, State);
                 {error, Reason} ->
                     logger:info("block_sync: unsolicited cmpctblock ~s "
-                                "reconstruct error ~p -- requesting the full "
-                                "block", [hash_hex(BlockHash), Reason]),
-                    request_unsolicited_full_block(Peer, BlockHash,
+                                "reconstruct error ~p -- checking full-block "
+                                "fallback", [hash_hex(BlockHash), Reason]),
+                    request_unsolicited_full_block(Peer, BlockHash, PrevHash,
                                                    ResolvedHeight, State)
             end;
         {error, short_id_collision} ->
             logger:debug("block_sync: unsolicited cmpctblock short-id "
-                         "collision; requesting full block"),
-            request_unsolicited_full_block(Peer, BlockHash,
+                         "collision; checking full-block fallback"),
+            request_unsolicited_full_block(Peer, BlockHash, PrevHash,
                                            ResolvedHeight, State);
         {error, Reason} ->
             logger:debug("block_sync: unsolicited cmpctblock init error: ~p",
@@ -2941,14 +2948,37 @@ resolve_unsolicited_cmpct_height(BlockHash, PrevHash) ->
             end
     end.
 
-request_unsolicited_full_block(_Peer, _BlockHash, unknown, State) ->
+%% Register an unsolicited cmpctblock fallback only when BlockHash matches the
+%% best header chain at Height, or the header at Height is not yet stored and
+%% PrevHash is the connected chain tip (the async tip-follow race).
+can_register_unsolicited_block(Height, BlockHash, PrevHash) ->
+    case catch header_chain_hash(Height) of
+        {ok, BlockHash} ->
+            true;
+        not_found ->
+            is_parent_chain_tip(Height, PrevHash);
+        _ ->
+            false
+    end.
+
+is_parent_chain_tip(Height, PrevHash) ->
+    case catch beamchain_chainstate:get_tip() of
+        {ok, {PrevHash, TipH}}
+          when is_integer(TipH), TipH >= 0, TipH + 1 =:= Height ->
+            true;
+        _ ->
+            false
+    end.
+
+request_unsolicited_full_block(_Peer, _BlockHash, _PrevHash, unknown, State) ->
     %% Unknown parent: header_sync:handle_headers will fetch ancestor headers
     %% first (Core net_processing.cpp:4485); never accept or register an
     %% unsolicited block without a known height.
     State;
-request_unsolicited_full_block(Peer, BlockHash, {ok, Height}, State) ->
+request_unsolicited_full_block(Peer, BlockHash, PrevHash, {ok, Height}, State) ->
     case (catch beamchain_db:has_block(BlockHash)) =:= true
-         orelse failed_block(BlockHash) =:= failed of
+         orelse failed_block(BlockHash) =:= failed
+         orelse not can_register_unsolicited_block(Height, BlockHash, PrevHash) of
         true ->
             State;
         false ->
@@ -2964,10 +2994,12 @@ request_unsolicited_full_block(Peer, BlockHash, {ok, Height}, State) ->
                 true ->
                     State;
                 false ->
-                    case maps:is_key(Height, State#state.in_flight) of
-                        true ->
+                    case maps:find(Height, State#state.in_flight) of
+                        {ok, {_ReqPeer, _ReqAt, BlockHash}} ->
                             request_full_block(Peer, BlockHash, State);
-                        false ->
+                        {ok, _OtherInFlight} ->
+                            State;
+                        error ->
                             Now = erlang:monotonic_time(millisecond),
                             InFlight2 = maps:put(Height, {Peer, Now, BlockHash},
                                                  State#state.in_flight),
