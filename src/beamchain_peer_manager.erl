@@ -2196,9 +2196,14 @@ count_by_direction(Dir) ->
     end, 0, ?PEER_TABLE).
 
 entry_to_map(#peer_entry{pid = Pid, address = Addr, direction = Dir,
-                         connected = Conn, info = Info, conn_type = ConnType}) ->
+                         connected = Conn, info = Info, conn_type = ConnType,
+                         best_height = BestHeight,
+                         announced_hash = AnnouncedHash,
+                         last_block_time = LastBlockTime}) ->
     #{pid => Pid, address => Addr, direction => Dir,
-      connected => Conn, info => Info, conn_type => ConnType}.
+      connected => Conn, info => Info, conn_type => ConnType,
+      best_height => BestHeight, announced_hash => AnnouncedHash,
+      last_block_time => LastBlockTime}.
 
 %%% ===================================================================
 %%% Internal: message handling

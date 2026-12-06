@@ -992,6 +992,7 @@ note_peer_height(Peer, Height, #state{peer_heights = PeerHeights} = State) ->
     case Height > Recorded of
         true ->
             catch beamchain_peer_manager:update_peer_height(Peer, Height),
+            catch beamchain_block_sync:note_peer_height(Peer, Height),
             State#state{peer_heights = maps:put(Peer, Height, PeerHeights)};
         false ->
             State

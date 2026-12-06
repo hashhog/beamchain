@@ -35,6 +35,7 @@
          handle_notfound/2,
          handle_peer_connected/2,
          handle_peer_disconnected/1,
+         note_peer_height/2,
          handle_cmpctblock/2,
          handle_blocktxn/2,
          get_status/0,
@@ -63,6 +64,8 @@
 -export([do_handle_cmpctblock/5, unsolicited_connect_penalty/1, test_new_state/0,
          test_state/1, test_get/2,
          admit_downloaded/3,
+         get_available_peers/1,
+         get_available_peers/2,
          validate_and_connect/3,
          find_start_height/0]).
 -endif.
@@ -366,6 +369,11 @@ handle_peer_connected(Peer, Info) ->
 handle_peer_disconnected(Peer) ->
     gen_server:cast(?SERVER, {peer_disconnected, Peer}).
 
+%% @doc Refresh a peer's known best height from header/block announcements.
+-spec note_peer_height(pid(), non_neg_integer()) -> ok.
+note_peer_height(Peer, Height) ->
+    gen_server:cast(?SERVER, {peer_height, Peer, Height}).
+
 %% @doc Handle a BIP152 compact block message.
 -spec handle_cmpctblock(pid(), map()) -> ok.
 handle_cmpctblock(Peer, CmpctBlock) ->
@@ -494,12 +502,19 @@ handle_cast_1({start_sync, Opts}, #state{status = idle,
     %% Gather currently connected peers
     Peers = gather_connected_peers(),
 
+    %% Preserve any live in-flight fallback requests in StartHeight..TargetHeight
+    %% (e.g. an unsolicited partial cmpctblock that requested the full tip block
+    %% just before header_sync notified headers_complete).
+    {PreservedIF, PreservedH2H, PreservedCounts} =
+        preserve_in_flight_for_range(StartHeight, TargetHeight, Peers, State),
+    FilteredQueue = [H || H <- Queue, not maps:is_key(H, PreservedIF)],
+
     Now = erlang:monotonic_time(millisecond),
     State2 = State#state{
         status = syncing,
-        download_queue = Queue,
-        in_flight = #{},
-        hash_to_height = #{},
+        download_queue = FilteredQueue,
+        in_flight = PreservedIF,
+        hash_to_height = PreservedH2H,
         downloaded = #{},
         downloaded_bytes = 0,
         next_to_validate = StartHeight,
@@ -509,7 +524,9 @@ handle_cast_1({start_sync, Opts}, #state{status = idle,
         validation_failures = #{},
         peers = Peers,
         peer_stats = maps:from_list(
-            [{Pid, #peer_stats{}} || Pid <- maps:keys(Peers)]),
+            [{Pid, #peer_stats{in_flight_count =
+                                   maps:get(Pid, PreservedCounts, 0)}}
+             || Pid <- maps:keys(Peers)]),
         progress_cb = ProgressCb,
         blocks_validated = 0,
         last_progress_time = Now,
@@ -557,8 +574,6 @@ handle_cast_1({start_sync, Opts}, #state{status = complete} = State) ->
             handle_cast_1({start_sync, Opts},
                         State2#state{status = idle,
                                      download_queue = [],
-                                     in_flight = #{},
-                                     hash_to_height = #{},
                                      downloaded = #{},
                                      downloaded_bytes = 0,
                                      stall_timer = undefined,
@@ -576,7 +591,9 @@ handle_cast_1({start_sync, Opts}, #state{status = syncing,
     NewTarget = clamp_to_header_tip(maps:get(target_height, Opts, OldTarget)),
     case NewTarget > OldTarget of
         true ->
-            Extra = lists:seq(OldTarget + 1, NewTarget),
+            Extra = [H || H <- lists:seq(OldTarget + 1, NewTarget),
+                          not maps:is_key(H, State#state.in_flight),
+                          not maps:is_key(H, State#state.downloaded)],
             logger:info("block_sync: extending target ~B -> ~B "
                         "(+~B blocks queued)",
                         [OldTarget, NewTarget, length(Extra)]),
@@ -669,6 +686,16 @@ handle_cast_1({peer_disconnected, Peer}, State) ->
     State2 = handle_peer_disconnect(Peer, State),
     {noreply, State2};
 
+handle_cast_1({peer_height, Peer, Height}, State)
+  when is_integer(Height), Height >= 0 ->
+    Peers2 = bump_peer_height(Peer, Height, State#state.peers),
+    State2 = State#state{peers = Peers2},
+    State3 = case State2#state.status of
+        syncing -> fill_pipeline(State2);
+        _ -> State2
+    end,
+    {noreply, State3};
+
 %% BIP152 compact block received. Accepted regardless of sync status:
 %% during IBD it's a solicited reply to a getdata; after IBD (status =
 %% complete) it's a high-bandwidth tip-follow announcement from a peer
@@ -691,14 +718,22 @@ handle_cast_1(_Msg, State) ->
 
 handle_info(stall_check, #state{status = syncing,
                                 next_to_validate = NextH} = State0) ->
-    State = recover_orphaned_frontier(State0),
+    State0a = prune_stale_downloaded(State0),
+    State = recover_orphaned_frontier(State0a),
     State2 = check_stalls(State),
     %% Also try to validate — the next block may have arrived since
     %% the last validate_sequential call but no event triggered it.
     State3 = validate_sequential(State2),
-    %% Reschedule
-    Timer = erlang:send_after(?STALL_CHECK_INTERVAL, self(), stall_check),
-    State4 = fill_pipeline(State3#state{stall_timer = Timer}),
+    %% Reschedule when still syncing; fill_pipeline/maybe_complete cancels
+    %% timers on transition to complete.
+    State3t = case State3#state.status of
+        syncing ->
+            Timer = erlang:send_after(?STALL_CHECK_INTERVAL, self(), stall_check),
+            State3#state{stall_timer = Timer};
+        _ ->
+            State3
+    end,
+    State4 = fill_pipeline(State3t),
     %% Log stall detection and escalate if wedged at same height.
     %% A block connecting in a worker is validation in progress, not a
     %% download stall (inline validation held this process for the whole
@@ -939,19 +974,96 @@ is_on_active_header_chain(_Hash, _Height) ->
 header_chain_hash(Height) ->
     beamchain_header_chain:hash_at(Height).
 
-%% Gather currently connected peers from peer_manager.
+%% Gather currently connected peers from peer_manager, merging live
+%% direction/conn_type/best_height/announcement metadata into Info.
 gather_connected_peers() ->
     AllPeers = beamchain_peer_manager:get_peers(),
     lists:foldl(fun(PeerMap, Acc) ->
         case maps:get(connected, PeerMap, false) of
             true ->
                 Pid = maps:get(pid, PeerMap),
-                Info = maps:get(info, PeerMap, #{}),
+                Info = merge_peer_entry_map(PeerMap),
                 maps:put(Pid, Info, Acc);
             false ->
                 Acc
         end
     end, #{}, AllPeers).
+
+merge_peer_entry_map(PeerMap) ->
+    Info0 = maps:get(info, PeerMap, #{}),
+    Info1 = case maps:find(direction, PeerMap) of
+        {ok, Dir} -> maps:put(direction, Dir, Info0);
+        error -> Info0
+    end,
+    Info2 = case maps:find(conn_type, PeerMap) of
+        {ok, CT} -> maps:put(conn_type, CT, Info1);
+        error -> Info1
+    end,
+    AnnouncedHash = maps:get(announced_hash, PeerMap, undefined),
+    AnnouncedH = case is_binary(AnnouncedHash)
+                      andalso byte_size(AnnouncedHash) =:= 32 of
+        true ->
+            case catch beamchain_db:get_block_index_by_hash(AnnouncedHash) of
+                {ok, #{height := AH}} when is_integer(AH), AH >= 0 -> AH;
+                _ -> 0
+            end;
+        false ->
+            0
+    end,
+    BestH = max(maps:get(best_height, PeerMap, 0), AnnouncedH),
+    Info3 = case BestH > 0 of
+        true ->
+            PrevBest = maps:get(best_height, Info2, 0),
+            Info2#{best_height => max(BestH, PrevBest), announced_tip => true};
+        false ->
+            Info2
+    end,
+    case maps:get(last_block_time, PeerMap, 0) > 0
+         orelse is_binary(AnnouncedHash) of
+        true -> Info3#{announced_tip => true};
+        false -> Info3
+    end.
+
+bump_peer_height(Peer, Height, Peers) when is_integer(Height), Height >= 0 ->
+    case maps:find(Peer, Peers) of
+        {ok, Info} ->
+            Updated = case peer_advertised_height(Info) of
+                {known, Prev} ->
+                    Info#{best_height => max(Prev, Height),
+                          announced_tip => true};
+                unknown ->
+                    Info#{announced_tip => true}
+            end,
+            maps:put(Peer, Updated, Peers);
+        error ->
+            Peers
+    end;
+bump_peer_height(_Peer, _Height, Peers) ->
+    Peers.
+
+preserve_in_flight_for_range(StartHeight, TargetHeight, Peers,
+                             #state{in_flight = OldIF}) ->
+    maps:fold(
+        fun(H, {P, _At, Hash} = Entry, {IFAcc, H2HAcc, CountAcc})
+              when H >= StartHeight, H =< TargetHeight ->
+                PeerAlive = maps:is_key(P, Peers),
+                HashMatches = case catch header_chain_hash(H) of
+                    {ok, ChainHash} when ChainHash =/= Hash -> false;
+                    _ -> true
+                end,
+                case PeerAlive andalso HashMatches of
+                    true ->
+                        {maps:put(H, Entry, IFAcc),
+                         maps:put(Hash, H, H2HAcc),
+                         maps:put(P, maps:get(P, CountAcc, 0) + 1, CountAcc)};
+                    false ->
+                        {IFAcc, H2HAcc, CountAcc}
+                end;
+           (_, _, Acc) ->
+                Acc
+        end,
+        {#{}, #{}, #{}},
+        OldIF).
 
 %%% ===================================================================
 %%% Internal: download-buffer budget (count + decoded term bytes)
@@ -1004,7 +1116,7 @@ admit_downloaded(#state{downloaded = D, downloaded_bytes = Bytes,
                         next_to_validate = Next,
                         download_queue = Queue} = State,
                  Height, Block) ->
-    case maps:is_key(Height, D) of
+    case Height < Next orelse maps:is_key(Height, D) of
         true ->
             State;
         false ->
@@ -1062,17 +1174,32 @@ remove_downloaded(Height, #state{downloaded = D,
             State
     end.
 
+%% Drop any buffered blocks at heights already below next_to_validate so stale
+%% arrivals cannot keep downloaded > 0, block maybe_complete, or wedge the
+%% stall watchdog at tip.
+prune_stale_downloaded(#state{downloaded = D,
+                              next_to_validate = NextH} = State) ->
+    case [K || K <- maps:keys(D), K < NextH] of
+        [] -> State;
+        StaleKeys -> lists:foldl(fun remove_downloaded/2, State, StaleKeys)
+    end.
+
 %%% ===================================================================
 %%% Internal: pipeline fill — request blocks from peers
 %%% ===================================================================
 
-fill_pipeline(#state{status = syncing, download_queue = []} = State) ->
+fill_pipeline(#state{status = syncing} = State0) ->
+    fill_pipeline_clean(prune_stale_downloaded(State0));
+fill_pipeline(State) ->
+    State.
+
+fill_pipeline_clean(#state{status = syncing, download_queue = []} = State) ->
     %% Queue is empty. Check if we're done.
     maybe_complete(State);
 
-fill_pipeline(#state{status = syncing,
-                     next_to_validate = NextH,
-                     downloaded = Downloaded} = State) ->
+fill_pipeline_clean(#state{status = syncing,
+                           next_to_validate = NextH,
+                           downloaded = Downloaded} = State) ->
     TotalInFlight = maps:size(State#state.in_flight),
     DownloadedAhead = maps:size(Downloaded),
     NeedNext = not maps:is_key(NextH, Downloaded),
@@ -1142,19 +1269,72 @@ fill_pipeline(#state{status = syncing,
                 false ->
                     assign_blocks_to_peers(AvailablePeers, State1)
             end
-    end;
-fill_pipeline(State) ->
-    State.
+    end.
 
-%% Get peers that have capacity for more in-flight blocks.
-get_available_peers(#state{peer_stats = PeerStats, peers = Peers}) ->
-    lists:filtermap(fun({Pid, Stats}) ->
-        case maps:is_key(Pid, Peers) andalso
-             Stats#peer_stats.in_flight_count < ?MAX_PER_PEER of
-            true -> {true, Pid};
-            false -> false
+%% Get peers that have capacity and advertised height >= the next requested
+%% height, preferring outbound / tip-announcing peers over inbound crawlers.
+get_available_peers(#state{download_queue = [ _ | _ ] = Queue} = State) ->
+    get_available_peers(lists:min(Queue), State);
+get_available_peers(#state{next_to_validate = NextH} = State) ->
+    get_available_peers(NextH, State).
+
+get_available_peers(ReqHeight, #state{peer_stats = PeerStats, peers = Peers}) ->
+    Ranked = lists:filtermap(fun({Pid, Stats}) ->
+        case maps:find(Pid, Peers) of
+            {ok, Info} ->
+                IsFeeler = maps:get(conn_type, Info, full_relay) =:= feeler,
+                HasCap = Stats#peer_stats.in_flight_count < ?MAX_PER_PEER,
+                HasHeight = peer_has_height(Info, ReqHeight),
+                case (not IsFeeler) andalso HasCap andalso HasHeight of
+                    true ->
+                        {true, {peer_sort_key(Pid, Info, Stats), Pid}};
+                    false ->
+                        false
+                end;
+            error ->
+                false
         end
-    end, maps:to_list(PeerStats)).
+    end, maps:to_list(PeerStats)),
+    [Pid || {_Key, Pid} <- lists:sort(Ranked)].
+
+peer_advertised_height(Info) when is_map(Info) ->
+    Heights = [V || K <- [best_height, start_height, height, peer_height],
+                    {ok, V} <- [maps:find(K, Info)],
+                    is_integer(V)],
+    case Heights of
+        [] -> unknown;
+        _ -> {known, lists:max(Heights)}
+    end;
+peer_advertised_height(_) ->
+    unknown.
+
+peer_has_height(Info, ReqHeight) ->
+    case peer_advertised_height(Info) of
+        unknown -> true;
+        {known, H} -> H >= ReqHeight
+    end.
+
+peer_sort_key(Pid, Info, Stats) ->
+    DirRank = case maps:get(direction, Info, undefined) of
+        outbound -> 0;
+        undefined -> 1;
+        inbound -> 2;
+        _ -> 2
+    end,
+    TipRank = case maps:get(announced_tip, Info, false) =:= true
+                   orelse maps:get(best_height, Info, 0) > 0 of
+        true -> 0;
+        false -> 1
+    end,
+    HeightScore = case peer_advertised_height(Info) of
+        {known, H} -> H;
+        unknown -> 0
+    end,
+    InFlight = case Stats of
+        #peer_stats{in_flight_count = C} -> C;
+        _ -> 0
+    end,
+    {DirRank, TipRank, -HeightScore, InFlight, Pid}.
 
 %% Blast-request a specific height from ALL connected peers simultaneously.
 %% Used during deadlock recovery to maximise the chance of getting the
@@ -1172,8 +1352,14 @@ blast_request_height(Height, #state{peers = Peers,
             false ->
             Item = #{type => ?MSG_WITNESS_BLOCK, hash => Hash},
             Now = erlang:monotonic_time(millisecond),
-            PeerList = [P || P <- maps:keys(Peers),
-                             not said_notfound(P, Hash, State)],
+            RankedPeers = [
+                {peer_sort_key(P, Info, maps:get(P, AllStats, #peer_stats{})), P}
+                || {P, Info} <- maps:to_list(Peers),
+                   maps:get(conn_type, Info, full_relay) =/= feeler,
+                   not said_notfound(P, Hash, State),
+                   peer_has_height(Info, Height)
+            ],
+            PeerList = [P || {_K, P} <- lists:sort(RankedPeers)],
             %% Pick the first peer as the "official" in_flight owner
             case PeerList of
                 [] ->
@@ -1279,9 +1465,17 @@ request_batch(Peer, BatchSize,
             State;
         _ ->
             Now = erlang:monotonic_time(millisecond),
+            PeerInfo = maps:get(Peer, State#state.peers, #{}),
             %% Look up hashes and build getdata items
             {Items, InFlight2, H2H2, _Skipped, NotHere} = lists:foldl(
                 fun(Height, {ItemsAcc, IFAcc, H2HAcc, SkipAcc, NHAcc}) ->
+                    case peer_has_height(PeerInfo, Height) of
+                        false ->
+                            %% Peer's advertised height is below Height:
+                            %% leave queued for a peer at >= Height.
+                            {ItemsAcc, IFAcc, H2HAcc, SkipAcc,
+                             [Height | NHAcc]};
+                        true ->
                     case header_chain_hash(Height) of
                         {ok, Hash} ->
                             case said_notfound(Peer, Hash, State) orelse
@@ -1325,6 +1519,7 @@ request_batch(Peer, BatchSize,
                                          [Height]),
                             {ItemsAcc, IFAcc, H2HAcc, SkipAcc + 1,
                              [Height | NHAcc]}
+                    end
                     end
                 end, {[], InFlight, H2H, 0, []}, Heights),
             RestQueue = lists:sort(NotHere) ++ RestQueue0,
@@ -1434,12 +1629,16 @@ handle_block_received(Peer, Block, BlockHash, State) ->
                     AllStats = update_peer_block_received(
                         RequestPeer, ResponseMs, State#state.peer_stats),
 
+                    BlockSource2 = case Height >= State#state.next_to_validate of
+                        true -> maps:put(Height, Peer, State#state.block_source);
+                        false -> State#state.block_source
+                    end,
                     State1 = State#state{
                         in_flight = InFlight2,
                         hash_to_height = H2H2,
                         peer_stats = AllStats,
-                        block_source = maps:put(Height, Peer,
-                                                State#state.block_source),
+                        peers = bump_peer_height(Peer, Height, State#state.peers),
+                        block_source = BlockSource2,
                         avg_block_bytes = update_avg_block_bytes(
                                             Block,
                                             State#state.avg_block_bytes)
@@ -1468,8 +1667,9 @@ handle_block_received(Peer, Block, BlockHash, State) ->
 %% Handle an unsolicited block (received outside of IBD syncing state).
 %% Validates and connects the block directly to the chain tip.
 %% chainstate:connect_block/1 handles full validation, storage, and tip update.
-handle_unsolicited_block(Peer, Block, State) ->
+handle_unsolicited_block(Peer, Block, State0) ->
     BlockHash = beamchain_serialize:block_hash(Block#block.header),
+    State = clear_registered_block_request(BlockHash, State0),
     case beamchain_db:has_block(BlockHash) of
         true ->
             %% Already have this block, ignore
@@ -1525,7 +1725,22 @@ handle_unsolicited_block(Peer, Block, State) ->
                                     logger:info("block_sync: connected unsolicited "
                                                 "block ~s at height ~B from ~p",
                                                 [hash_hex(BlockHash), Height, Peer]),
-                                    State;
+                                    Peers2 = bump_peer_height(Peer, Height,
+                                                              State#state.peers),
+                                    case State#state.status of
+                                        syncing ->
+                                            State#state{peers = Peers2};
+                                        _ ->
+                                            State#state{
+                                                peers = Peers2,
+                                                next_to_validate =
+                                                    max(State#state.next_to_validate,
+                                                        Height + 1),
+                                                target_height =
+                                                    max(State#state.target_height,
+                                                        Height)
+                                            }
+                                    end;
                                 {error, Reason} ->
                                     case unsolicited_connect_penalty(Reason) of
                                         0 when Reason =/= bad_prevblk ->
@@ -1659,8 +1874,9 @@ park_for_chain_pause(State0) ->
 %% reorganised to a heavier fork below the connected tip, the blocks
 %% from fork_point+1 must be re-downloaded and reconnected via the
 %% reorg path, so we must not fast-forward past the fork point.
-fast_forward(#state{next_to_validate = NextH,
-                    downloaded = Downloaded} = State) ->
+fast_forward(State0) ->
+    #state{next_to_validate = NextH,
+           downloaded = Downloaded} = State = prune_stale_downloaded(State0),
     case beamchain_chainstate:get_tip() of
         {ok, {TipHash, TipH}} when TipH >= NextH ->
             %% Highest height the connected chain still agrees with the
@@ -2615,18 +2831,18 @@ handle_cmpctblock_received(Peer, CmpctBlock, State) ->
     #{header := Header} = CmpctBlock,
     BlockHash = beamchain_serialize:block_hash(Header),
 
-    %% Check if we requested this block
-    case maps:find(BlockHash, State#state.hash_to_height) of
-        {ok, Height} ->
-            do_handle_cmpctblock(Peer, CmpctBlock, BlockHash, Height, State);
-        error ->
-            %% Unsolicited compact block — BIP152 high-bandwidth tip-follow
-            %% announcement from a peer that honored our sendcmpct
-            %% announce=true. Try to reconstruct from mempool/recent_txns;
-            %% if reconstruction succeeds, route through the
-            %% unsolicited-block validation+connect path. If reconstruction
-            %% needs missing transactions or initialization fails, drop —
-            %% peer's BIP152 fallback will retry via inv→getdata→block.
+    %% Check if we requested this block in an active sync pass
+    case State#state.status of
+        syncing ->
+            case maps:find(BlockHash, State#state.hash_to_height) of
+                {ok, Height} ->
+                    do_handle_cmpctblock(Peer, CmpctBlock, BlockHash, Height,
+                                         State);
+                error ->
+                    do_handle_unsolicited_cmpctblock(Peer, CmpctBlock,
+                                                     BlockHash, State)
+            end;
+        _ ->
             do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State)
     end.
 
@@ -2647,12 +2863,26 @@ handle_cmpctblock_received(Peer, CmpctBlock, State) ->
 %% connected peer's version height or the 5-minute random probe. That is
 %% the "headers stop advancing" half of every 2026-10-07 wedge (970353:
 %% 31 minutes, 3 blocks, no announcement reached header_sync).
-do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State) ->
+do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State0) ->
     #{header := Header} = CmpctBlock,
+    PrevHash = Header#block_header.prev_hash,
     %% (1) The header goes to header_sync first (Core ProcessNewBlockHeaders):
     %% if it extends our header chain it is stored and block download
     %% follows through the normal path, whatever the body does here.
     _ = (catch beamchain_header_sync:handle_headers(Peer, [Header])),
+    ResolvedHeight = resolve_unsolicited_cmpct_height(BlockHash, PrevHash),
+    State = case ResolvedHeight of
+        {ok, H0} ->
+            case (catch header_chain_hash(H0)) =:= {ok, BlockHash} of
+                true ->
+                    State0#state{peers = bump_peer_height(Peer, H0,
+                                                          State0#state.peers)};
+                false ->
+                    State0
+            end;
+        unknown ->
+            State0
+    end,
     case beamchain_compact_block:init_compact_block(CmpctBlock) of
         {ok, CompactState} ->
             RecentTxns = State#state.recent_txns,
@@ -2662,27 +2892,159 @@ do_handle_unsolicited_cmpctblock(Peer, CmpctBlock, BlockHash, State) ->
                     logger:info("block_sync: reconstructed unsolicited "
                                 "cmpctblock ~s from ~p (BIP152 hb tip)",
                                 [hash_hex(BlockHash), Peer]),
-                    handle_unsolicited_block(Peer, Block, State);
+                    StateC = handle_unsolicited_block(Peer, Block, State),
+                    case StateC#state.status =:= syncing
+                         andalso StateC#state.connecting =:= undefined of
+                        true -> fill_pipeline(validate_sequential(StateC));
+                        false -> StateC
+                    end;
                 {partial, _PartialState} ->
-                    %% (2) Never drop it: fetch the whole block from the
-                    %% announcer (Core would send getblocktxn; a full
-                    %% getdata is the simpler equivalent). Still deferred:
+                    %% (2) Never drop it when eligible: register BlockHash ->
+                    %% Height in hash_to_height (and in_flight) before
+                    %% requesting the full block from the announcer so a
+                    %% syncing arrival is not ignored. Still deferred:
                     %% optimistic reconstruction of a block already in
                     %% flight from another peer (Core
                     %% net_processing.cpp:4641-4653, audit G11).
                     logger:info("block_sync: unsolicited cmpctblock ~s from "
-                                "~p missing txs -- requesting the full block",
+                                "~p missing txs -- checking full-block "
+                                "fallback",
                                 [hash_hex(BlockHash), Peer]),
-                    request_full_block(Peer, BlockHash, State);
+                    request_unsolicited_full_block(Peer, BlockHash, PrevHash,
+                                                   ResolvedHeight, State);
                 {error, Reason} ->
                     logger:info("block_sync: unsolicited cmpctblock ~s "
-                                "reconstruct error ~p -- requesting the full "
-                                "block", [hash_hex(BlockHash), Reason]),
-                    request_full_block(Peer, BlockHash, State)
+                                "reconstruct error ~p -- checking full-block "
+                                "fallback", [hash_hex(BlockHash), Reason]),
+                    request_unsolicited_full_block(Peer, BlockHash, PrevHash,
+                                                   ResolvedHeight, State)
             end;
+        {error, short_id_collision} ->
+            logger:debug("block_sync: unsolicited cmpctblock short-id "
+                         "collision; checking full-block fallback"),
+            request_unsolicited_full_block(Peer, BlockHash, PrevHash,
+                                           ResolvedHeight, State);
         {error, Reason} ->
             logger:debug("block_sync: unsolicited cmpctblock init error: ~p",
                          [Reason]),
+            State
+    end.
+
+resolve_unsolicited_cmpct_height(BlockHash, PrevHash) ->
+    case catch beamchain_db:get_block_index_by_hash(BlockHash) of
+        {ok, #{height := H}} when is_integer(H), H >= 0 ->
+            {ok, H};
+        _ ->
+            case catch beamchain_chainstate:get_tip() of
+                {ok, {PrevHash, TipH}} when is_integer(TipH), TipH >= 0 ->
+                    {ok, TipH + 1};
+                _ ->
+                    case catch beamchain_db:get_block_index_by_hash(PrevHash) of
+                        {ok, #{height := PH}} when is_integer(PH), PH >= 0 ->
+                            {ok, PH + 1};
+                        _ ->
+                            unknown
+                    end
+            end
+    end.
+
+%% Register an unsolicited cmpctblock fallback only when BlockHash matches the
+%% best header chain at Height, or the header at Height is not yet stored and
+%% PrevHash is the connected chain tip (the async tip-follow race).
+can_register_unsolicited_block(Height, BlockHash, PrevHash) ->
+    case catch header_chain_hash(Height) of
+        {ok, BlockHash} ->
+            true;
+        not_found ->
+            is_parent_chain_tip(Height, PrevHash);
+        _ ->
+            false
+    end.
+
+is_parent_chain_tip(Height, PrevHash) ->
+    case catch beamchain_chainstate:get_tip() of
+        {ok, {PrevHash, TipH}}
+          when is_integer(TipH), TipH >= 0, TipH + 1 =:= Height ->
+            true;
+        _ ->
+            false
+    end.
+
+request_unsolicited_full_block(_Peer, _BlockHash, _PrevHash, unknown, State) ->
+    %% Unknown parent: header_sync:handle_headers will fetch ancestor headers
+    %% first (Core net_processing.cpp:4485); never accept or register an
+    %% unsolicited block without a known height.
+    State;
+request_unsolicited_full_block(Peer, BlockHash, PrevHash, {ok, Height}, State) ->
+    case (catch beamchain_db:has_block(BlockHash)) =:= true
+         orelse failed_block(BlockHash) =:= failed
+         orelse not can_register_unsolicited_block(Height, BlockHash, PrevHash) of
+        true ->
+            State;
+        false ->
+            TipH = case catch beamchain_chainstate:get_tip_height() of
+                {ok, TH} when is_integer(TH) -> TH;
+                _ -> -1
+            end,
+            TooFar = TipH >= 0 andalso is_too_far_ahead(Height, TipH),
+            AlreadyBuffered = maps:is_key(Height, State#state.downloaded),
+            BelowCursor = State#state.status =:= syncing
+                          andalso Height < State#state.next_to_validate,
+            case TooFar orelse AlreadyBuffered orelse BelowCursor of
+                true ->
+                    State;
+                false ->
+                    case maps:find(Height, State#state.in_flight) of
+                        {ok, {_ReqPeer, _ReqAt, BlockHash}} ->
+                            request_full_block(Peer, BlockHash, State);
+                        {ok, _OtherInFlight} ->
+                            State;
+                        error ->
+                            Now = erlang:monotonic_time(millisecond),
+                            InFlight2 = maps:put(Height, {Peer, Now, BlockHash},
+                                                 State#state.in_flight),
+                            H2H2 = maps:put(BlockHash, Height,
+                                            State#state.hash_to_height),
+                            AllStats = State#state.peer_stats,
+                            PStats = maps:get(Peer, AllStats, #peer_stats{}),
+                            PStats2 = PStats#peer_stats{
+                                in_flight_count =
+                                    PStats#peer_stats.in_flight_count + 1
+                            },
+                            AllStats2 = maps:put(Peer, PStats2, AllStats),
+                            Queue2 = lists:delete(Height,
+                                                  State#state.download_queue),
+                            Target2 = case State#state.status of
+                                syncing -> max(State#state.target_height, Height);
+                                _ -> State#state.target_height
+                            end,
+                            State2 = State#state{
+                                in_flight = InFlight2,
+                                hash_to_height = H2H2,
+                                peer_stats = AllStats2,
+                                download_queue = Queue2,
+                                target_height = Target2
+                            },
+                            request_full_block(Peer, BlockHash, State2)
+                    end
+            end
+    end.
+
+clear_registered_block_request(BlockHash, State) ->
+    case maps:take(BlockHash, State#state.hash_to_height) of
+        {Height, H2H2} ->
+            case maps:find(Height, State#state.in_flight) of
+                {ok, {ReqPeer, _ReqAt, BlockHash}} ->
+                    InFlight2 = maps:remove(Height, State#state.in_flight),
+                    Stats2 = decrement_peer_in_flight(ReqPeer,
+                                                      State#state.peer_stats),
+                    State#state{hash_to_height = H2H2,
+                                in_flight = InFlight2,
+                                peer_stats = Stats2};
+                _ ->
+                    State#state{hash_to_height = H2H2}
+            end;
+        error ->
             State
     end.
 
