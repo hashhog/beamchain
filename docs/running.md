@@ -34,7 +34,8 @@ Every option accepts `--name=value` and `--name value`.
 | `--datadir=<dir>` | `~/.beamchain` | Base data directory. Networks other than mainnet use `<dir>/<network>`. |
 | `--conf=<file>` | `<network datadir>/beamchain.conf` | Config file (see below). |
 | `--rpc-port=<n>` | per network | JSON-RPC port. |
-| `--rpcbind=<addr>` | `127.0.0.1` | Address the JSON-RPC listener binds. An IPv4 or IPv6 address (brackets optional) or a host name; no port. `0.0.0.0` exposes RPC on every interface. |
+| `--rpcbind=<addr>` | `127.0.0.1` | Address the JSON-RPC (and REST) listener binds. An IPv4 or IPv6 address (brackets optional) or a host name; no port. `0.0.0.0` exposes RPC on every interface. |
+| `--metricsbind=<addr>` | `127.0.0.1` | Address the unauthenticated Prometheus `/metrics` listener binds. |
 | `--p2p-port=<n>` | per network | P2P listen port. |
 | `--connect=<ip:port>` | none | Connect only to this peer; repeatable. Turns off DNS seeds and automatic outbound connections. |
 | `--nodnsseed`, `--dnsseed=0` | seeds on | Do not resolve DNS seeds. |
@@ -44,8 +45,10 @@ Every option accepts `--name=value` and `--name value`.
 | `--noassumevalid`, `--assumevalid=0` | assumevalid on | Verify scripts in every block, including those below the built-in assume-valid block. |
 | `--txindex[=0\|1]` | 0 | Keep a transaction index (for `getrawtransaction` without a block hash). |
 | `--coinstatsindex[=0\|1]` | 0 | Keep per-height UTXO-set statistics (for `gettxoutsetinfo` at past heights). |
-| `--cfilter=<0\|1>`, `--blockfilterindex[=basic]` | 0 | Build BIP-158 basic block filters and serve BIP-157. |
-| `--dbcache=<MiB>` | 4096 | UTXO cache budget. Performance only. |
+| `--cfilter=<0\|1>`, `--blockfilterindex[=basic]`, `-blockfilterindex[=basic]` | 0 | Build BIP-158 basic block filters and serve BIP-157. |
+| `--maxmempool=<MB>`, `-maxmempool=<MB>` | 300 | Maximum mempool memory usage in MB. |
+| `--fallbackfee=<BTC/kvB>`, `-fallbackfee=<BTC/kvB>` | 0 (disabled) | Fee rate used when fee estimation has too little data. |
+| `--dbcache=<MiB>`, `-dbcache=<MiB>` | 4096 (IBD) / 450 (post-IBD) | Total ETS UTXO cache + RocksDB shared block-cache cap in MiB (minimum 4). Performance only. |
 | `--par=<n>` | 0 | Script-check threads: 0 = one per core, negative = leave that many cores free; at most 32. |
 | `--rpc-tls-cert=<file>`, `--rpc-tls-key=<file>` | unset | Serve RPC over HTTPS. Both or neither; one alone is a startup error. |
 | `--listenonion=<0\|1>` | 0 | Publish a Tor v3 onion service through the Tor control port. |
@@ -58,7 +61,7 @@ Every option accepts `--name=value` and `--name value`.
 | `--pid=<file>` | `<network datadir>/beamchain.pid` | PID file. |
 | `--daemon` | off | Detach into the background after starting. |
 | `--printtoconsole[=0\|1]` | off | Also write log lines to the terminal. |
-| `--debug[=<cats>]` | off | Debug logging, for all modules or for `net,rpc,mempool,validation,sync,db,zmq,wallet,miner`. |
+| `--debug[=<cats>]` | off | Debug logging, for all modules or for `net,rpc,mempool,validation,sync,db,zmq,wallet,miner,all`. |
 | `-h`, `--help` / `-v`, `--version` | | Help or version. |
 
 An unknown option prints the help and exits with status 1.
@@ -74,11 +77,14 @@ the data directory cannot be set here; use the options or environment variables.
 |---|---|---|
 | `rpcport`, `p2pport` | per network | Same as `--rpc-port` / `--p2p-port` (the options win). The `status` and `stop` commands do not read this file, so pass `--rpc-port` to them as well. |
 | `rpcbind` | `127.0.0.1` | Same as `--rpcbind` (the option wins). |
+| `metricsbind` | `127.0.0.1` | Same as `--metricsbind` (the option wins). |
 | `rpcuser`, `rpcpassword` | unset | RPC credentials, accepted in addition to the cookie. |
 | `rpctlscert`, `rpctlskey` | unset | Same as `--rpc-tls-cert` / `--rpc-tls-key`. |
 | `prune` | 0 | 0 = keep all blocks, 1 = prune only via `pruneblockchain`, 550 or more = target size in MiB. |
 | `txindex`, `coinstatsindex`, `blockfilterindex`, `txospenderindex` | 0 | Indexes (`1` = on). |
-| `dbcache` | 4096 | Same as `--dbcache`. |
+| `dbcache` | 4096 (IBD) / 450 (post-IBD) | Same as `--dbcache`. |
+| `maxmempool` | 300 | Same as `--maxmempool`. |
+| `fallbackfee` | 0 | Same as `--fallbackfee`. |
 | `par` | 0 | Same as `--par`. |
 | `mempoolfullrbf` | 1 | Full replace-by-fee in the mempool. |
 | `peerbloomfilters` | 0 | Advertise NODE_BLOOM and answer BIP-35 `mempool` requests. |
@@ -102,6 +108,7 @@ set these variables, so an option wins over an inherited variable.
 | `BEAMCHAIN_REST`, `BEAMCHAIN_REST_PORT` | `rest`; REST port (default RPC port + 10) |
 | `BEAMCHAIN_TXINDEX`, `BEAMCHAIN_COINSTATSINDEX`, `BEAMCHAIN_BLOCKFILTERINDEX`, `BEAMCHAIN_TXOSPENDERINDEX` | index keys |
 | `BEAMCHAIN_PRUNE`, `BEAMCHAIN_DBCACHE`, `BEAMCHAIN_PAR` | `prune`, `dbcache`, `par` |
+| `BEAMCHAIN_MAXMEMPOOL`, `BEAMCHAIN_FALLBACKFEE` | `maxmempool`, `fallbackfee` |
 | `BEAMCHAIN_ASSUMEVALID=0` | `--noassumevalid` |
 | `BEAMCHAIN_FULLRBF`, `BEAMCHAIN_PEERBLOOMFILTERS`, `BEAMCHAIN_TXRECONCILIATION` | matching keys |
 | `BEAMCHAIN_ZMQPUBHASHBLOCK` (and the other four `ZMQPUB*`) | ZMQ keys |
@@ -120,9 +127,9 @@ set these variables, so an option wins over an inherited variable.
 | signet | 38333 | 38332 | 38342 |
 | regtest | 18444 | 18443 | 18453 |
 
-The Prometheus endpoint is on port 9332 for every network. RPC binds `127.0.0.1`
-(see `--rpcbind`) and so does the unauthenticated Prometheus endpoint (see
-`--metricsbind=<addr>` or `metricsbind=`); every other listener binds all interfaces. Run beside another node on the same machine with `--rpc-port` and
+The Prometheus endpoint is on port 9332 for every network. RPC and REST bind `127.0.0.1`
+(see `--rpcbind` / `rpcbind=`), and the unauthenticated Prometheus endpoint binds
+`127.0.0.1` (see `--metricsbind` / `metricsbind=`); the P2P listener binds all interfaces. Run beside another node on the same machine with `--rpc-port` and
 `--p2p-port`. If port 9332 is busy, startup retries for about 30 seconds and then
 continues without metrics. RPC and P2P are already up by then, but services started
 after metrics, such as REST, wait for those 30 seconds. To move or turn off the
@@ -152,9 +159,12 @@ ERL_FLAGS="-beamchain metrics_port 0"     ./_build/default/bin/beamchain start -
 ## Resources
 
 Mainnet without pruning needs about as much disk as Bitcoin Core's blocks directory
-plus the UTXO set: plan for at least 1 TB of SSD. The default `--dbcache=4096` plus
-RocksDB and the Erlang VM need well over 4 GB; 16 GB of RAM is a comfortable minimum
-for initial sync. `--dbcache` and `--par` trade memory and cores for speed and do not
+plus the UTXO set: plan for at least 1 TB of SSD. When `--dbcache` is omitted, the
+combined ETS UTXO cache and RocksDB shared block cache defaults to 4096 MiB during
+initial block download (3840 MiB ETS + 256 MiB RocksDB) and drops to 450 MiB
+(338 MiB ETS + 112 MiB RocksDB) once synced; setting `--dbcache=<MiB>` (minimum 4 MiB)
+caps that combined budget in both phases. Allow 16 GB of RAM for initial sync.
+`--dbcache` and `--par` trade memory and cores for speed and do not
 change validation results. Block download keeps up to 256 MiB of downloaded blocks
 (wire size) ahead of validation; on a small machine lower it through `ERL_FLAGS`,
 for example `ERL_FLAGS="-beamchain block_download_buffer_mb 64"` (minimum 8).

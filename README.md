@@ -10,12 +10,12 @@ A Bitcoin full node written from scratch in Erlang/OTP. One of the ten [hashhog]
 |---|---|
 | Mainnet validation | Validated mainnet from genesis to height 958,794 with assumevalid off and matched Bitcoin Core's `gettxoutsetinfo` `hash_serialized_3` there (`29692050…6e7af0`, 166,180,925 coins). How to reproduce: [docs/status.md](docs/status.md#utxo-set-hash-at-height-958794). |
 | Regtest vs Core v31.1 | `test/bc3_core_regtest.sh` mines and spends on Core v31.1, feeds the blocks to beamchain and compares tip, `gettxoutsetinfo` and `scantxoutset`: 141 of 141 fields match. See [docs/status.md](docs/status.md#regtest-comparison-with-core-v311). |
-| RPC | 140 JSON-RPC methods modelled on Core's, plus optional REST, ZMQ and a Prometheus endpoint. Method list in [docs/rpc.md](docs/rpc.md). |
+| RPC | 141 JSON-RPC methods modelled on Core's, plus optional REST, ZMQ and a Prometheus endpoint. Method list in [docs/rpc.md](docs/rpc.md). |
 | P2P | Headers-first sync, parallel block download, compact blocks (BIP-152), BIP-324 v2 transport, addrv2, Erlay, SOCKS5/Tor/I2P. |
 | Wallet | HD wallet (BIP-32/39/44/49/84/86), descriptors, PSBT, multi-wallet. Not audited. |
-| Known limitations | Ten unit tests fail on `master`; no Docker image that builds from source; `status`/`stop` need the network subdirectory as `--datadir`. See [docs/status.md](docs/status.md#known-limitations). |
+| Known limitations | No Docker image that builds from source; `status`/`stop` need the network subdirectory as `--datadir`. See [docs/status.md](docs/status.md#known-limitations). |
 
-Last updated: 2026-10-17.
+Last updated: 2026-12-06.
 
 ## Quick start
 
@@ -70,10 +70,11 @@ pass `--metricsbind=<addr>` (or set `metricsbind=`) to expose it elsewhere. If t
 busy the node retries for about 30 seconds, then carries on without metrics.
 
 A mainnet node keeps every block unless you set `prune=<MiB>` (550 or more) in the
-config file: plan for at least 1 TB of fast disk without pruning. The UTXO cache
-defaults to 4096 MiB (`--dbcache=<MiB>`); give the machine 16 GB of RAM.
-`--noassumevalid` checks every script from genesis instead of trusting the built-in
-assume-valid block.
+config file: plan for at least 1 TB of fast disk without pruning. `--dbcache=<MiB>` caps
+the combined ETS UTXO cache and RocksDB block cache (minimum 4 MiB; defaults to 4096 MiB
+during initial block download and 450 MiB post-IBD); give the machine 16 GB of RAM for
+initial sync. `--noassumevalid` checks every script from genesis instead of trusting the
+built-in assume-valid block.
 
 All flags, config-file keys, environment variables, the data directory layout and
 logging are in [docs/running.md](docs/running.md).
@@ -99,7 +100,7 @@ The method list, REST endpoints and known differences from Core are in
 rebar3 eunit
 ```
 
-This runs every module in `test/` (about 5,300 tests; see
+This runs every module in `test/` (5,923 tests, 0 failures; see
 [docs/status.md](docs/status.md#test-suite) for the current result).
 
 ```

@@ -9,32 +9,15 @@ rebar3 eunit
 ```
 
 This builds the `test` profile and runs every EUnit module: the tests inside `src/`
-modules and every `test/*_tests.erl`. It takes about five minutes on a 16-core
-machine. Core's script and sighash vectors are checked in under `test/data/`, so no
-Bitcoin Core checkout is needed.
+modules and every `test/*_tests.erl`. It takes about five to eight minutes on a
+multi-core machine. Core's script and sighash vectors are checked in under `test/data/`,
+so no Bitcoin Core checkout is needed.
 
 Result on `master` at the date in the README:
 
 ```
-  Failed: 10.  Skipped: 0.  Passed: 5257.
+5923 tests, 0 failures
 ```
-
-rebar3's reporter stops while printing the third failure and never prints the totals
-(it ends with `===> Error running tests`). The line above comes from running the same
-test set through EUnit's plain reporter:
-
-```bash
-rebar3 eunit   # once, to build the test profile
-erl -noshell -pa _build/test/lib/*/ebin -pa _build/test/lib/beamchain/test -eval '
-  {ok, Fs} = file:list_dir("_build/test/lib/beamchain/test"),
-  Src = [filename:basename(F, ".erl") || F <- filelib:wildcard("src/*.erl")],
-  Mods = [list_to_atom(filename:basename(F, ".beam")) || F <- Fs,
-          filename:extension(F) =:= ".beam",
-          not lists:member(filename:basename(F, "_tests.beam"), Src)],
-  eunit:test([{application, beamchain} | [{module, M} || M <- lists:sort(Mods)]], []),
-  halt().'
-```
- The failures are listed under [Known limitations](#known-limitations).
 
 To run one module:
 
@@ -145,15 +128,6 @@ MANIFEST.sha256: OK
   (`<datadir>/regtest/regtest/wallet`).
 - The Prometheus port (9332) can only be changed through `ERL_FLAGS`
   (see [running.md](running.md#networks-and-ports)).
-- The REST listener binds every interface.
 - 30 methods in Core v31.1's `help` are not implemented, mostly label, rescan and
   send-many wallet calls; see [rpc.md](rpc.md#in-core-v311-but-not-in-beamchain).
 - PayJoin (BIP-78) lacks output substitution and the anti-fingerprinting rules.
-- Ten unit tests fail on `master`:
-  - `beamchain_gate6_tests`: `mempool_survives_busy_chainstate`,
-    `mempool_busy_chainstate_unknown_mtp`, `mempool_refuses_after_abort`,
-    `mempool_control_accept`, `mempool_control_bad_sig`
-  - `beamchain_invalidate_sticky_tests`: `header_layer`, `no_whole_index_walk`
-  - `beamchain_mempool_bip68_tests`: `disabled_lock_on_mempool_parent`
-  - `beamchain_w118_wallet_tests`: `g27_listunspent_exists_test_`
-  - `beamchain_w126_bip152_tests`: `g13_no_map_block_source_test`
