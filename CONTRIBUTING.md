@@ -10,8 +10,9 @@ rebar3 eunit        # the whole test suite
 rebar3 xref         # static cross-reference check
 ```
 
-[docs/status.md](docs/status.md#test-suite) lists the tests that currently fail on
-`master`. A pull request must not add to that list.
+The full EUnit suite passes on `master` (see
+[docs/status.md](docs/status.md#test-suite)). Pull requests must keep `rebar3 eunit`
+green.
 
 Optional: `git config --local core.hooksPath scripts/hooks` installs a pre-push hook
 that runs `rebar3 xref` and the release cold-boot test before every push.

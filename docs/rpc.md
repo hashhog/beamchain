@@ -26,8 +26,8 @@ To serve RPC over HTTPS, pass `--rpc-tls-cert` and `--rpc-tls-key`.
 
 ## Methods
 
-The node dispatches 140 methods (`handle_method/3` in `src/beamchain_rpc.erl`).
-They are grouped below the way Core's `help` groups them. 121 of them have the same
+The node dispatches 141 methods (`handle_method/3` in `src/beamchain_rpc.erl`).
+They are grouped below the way Core's `help` groups them. 122 of them have the same
 name in Core v31.1.
 
 | Group | Methods |
@@ -40,7 +40,7 @@ name in Core v31.1.
 | Raw transactions | `analyzepsbt`, `combinepsbt`, `combinerawtransaction`, `converttopsbt`, `createpsbt`, `createrawtransaction`, `decodepsbt`, `decoderawtransaction`, `decodescript`, `descriptorprocesspsbt`, `finalizepsbt`, `fundrawtransaction`, `getrawtransaction`, `joinpsbts`, `sendrawtransaction`, `signrawtransactionwithkey`, `submitpackage`, `testmempoolaccept`, `utxoupdatepsbt` |
 | Util | `createmultisig`, `deriveaddresses`, `estimatesmartfee`, `getdescriptorinfo`, `getindexinfo`, `signmessagewithprivkey`, `validateaddress`, `verifymessage` |
 | Wallet | `backupwallet`, `bumpfee`, `createwallet`, `encryptwallet`, `getaddressinfo`, `getbalance`, `getbalances`, `getnewaddress`, `getrawchangeaddress`, `gettransaction`, `getwalletinfo`, `importdescriptors`, `listdescriptors`, `listlockunspent`, `listtransactions`, `listunspent`, `listwallets`, `loadwallet`, `lockunspent`, `psbtbumpfee`, `rescanblockchain`, `restorewallet`, `send`, `sendtoaddress`, `signmessage`, `signrawtransactionwithwallet`, `unloadwallet`, `walletcreatefundedpsbt`, `walletlock`, `walletpassphrase`, `walletprocesspsbt` |
-| Hidden or test-only in Core | `addpeeraddress`, `estimaterawfee`, `getorphantxs`, `invalidateblock`, `reconsiderblock` |
+| Hidden or test-only in Core | `addpeeraddress`, `estimaterawfee`, `getorphantxs`, `invalidateblock`, `reconsiderblock`, `setmocktime` |
 
 ### Not in Core v31.1
 
@@ -80,7 +80,8 @@ name in Core v31.1.
 ## REST
 
 With `rest=1` in the config file (or `BEAMCHAIN_REST=1`), a read-only REST server
-listens on the RPC port plus 10 (18453 on regtest), without authentication. It follows
+listens on the RPC bind address (`127.0.0.1` by default, or `--rpcbind`/`rpcbind=`) at
+the RPC port plus 10 (18453 on regtest), without authentication. It follows
 Core's `rest.cpp`; every path ends in `.json`, `.bin` or `.hex`:
 
 | Path | Returns |
