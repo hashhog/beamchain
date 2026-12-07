@@ -1357,6 +1357,106 @@ static ERL_NIF_TERM batch_schnorr_verify_nif(ErlNifEnv *env, int argc,
 }
 
 /* ------------------------------------------------------------------ */
+/* siphash_uint256_nif(K0, K1, Data32) -> uint64()                     */
+/* BIP-152 short-txid hot path (Core CSipHasher / SipHashUint256).     */
+/* ------------------------------------------------------------------ */
+
+static inline uint64_t read_le64(const unsigned char *p)
+{
+    return ((uint64_t)p[0])       |
+           ((uint64_t)p[1] << 8)  |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+#define ROTL64(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
+
+#define SIPROUND(v0, v1, v2, v3) \
+    do {                         \
+        (v0) += (v1);            \
+        (v1) = ROTL64((v1), 13); \
+        (v1) ^= (v0);            \
+        (v0) = ROTL64((v0), 32); \
+        (v2) += (v3);            \
+        (v3) = ROTL64((v3), 16); \
+        (v3) ^= (v2);            \
+        (v0) += (v3);            \
+        (v3) = ROTL64((v3), 21); \
+        (v3) ^= (v0);            \
+        (v2) += (v1);            \
+        (v1) = ROTL64((v1), 17); \
+        (v1) ^= (v2);            \
+        (v2) = ROTL64((v2), 32); \
+    } while (0)
+
+static ERL_NIF_TERM siphash_uint256_nif(ErlNifEnv *env, int argc,
+                                        const ERL_NIF_TERM argv[])
+{
+    ErlNifUInt64 k0_nif, k1_nif;
+    ErlNifBinary data;
+
+    if (argc != 3 ||
+        !enif_get_uint64(env, argv[0], &k0_nif) ||
+        !enif_get_uint64(env, argv[1], &k1_nif) ||
+        !enif_inspect_binary(env, argv[2], &data) ||
+        data.size != 32) {
+        return enif_make_badarg(env);
+    }
+
+    uint64_t k0 = (uint64_t)k0_nif;
+    uint64_t k1 = (uint64_t)k1_nif;
+    uint64_t d0 = read_le64(data.data);
+    uint64_t d1 = read_le64(data.data + 8);
+    uint64_t d2 = read_le64(data.data + 16);
+    uint64_t d3 = read_le64(data.data + 24);
+
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+
+    v3 ^= d0;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= d0;
+
+    v3 ^= d1;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= d1;
+
+    v3 ^= d2;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= d2;
+
+    v3 ^= d3;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= d3;
+
+    /* Final length block for 32-byte input: 32 << 56 */
+    const uint64_t b = ((uint64_t)32) << 56;
+    v3 ^= b;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xffULL;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+
+    uint64_t res = v0 ^ v1 ^ v2 ^ v3;
+    return enif_make_uint64(env, (ErlNifUInt64)res);
+}
+
+/* ------------------------------------------------------------------ */
 /* NIF table                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -1367,6 +1467,8 @@ static ErlNifFunc nif_funcs[] = {
         0},  /* Fast enough for normal scheduler */
     {"sha256_hardware_info_nif",   0, sha256_hardware_info_nif,
         0},  /* Query only, very fast */
+    {"siphash_uint256_nif",        3, siphash_uint256_nif,
+        0},  /* 14 integer rounds on 32 bytes (~15 ns), normal scheduler */
     {"batch_ecdsa_verify_nif",     1, batch_ecdsa_verify_nif,
         ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"batch_schnorr_verify_nif",   1, batch_schnorr_verify_nif,
