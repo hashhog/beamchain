@@ -156,6 +156,9 @@ double_sha256_nif(_Data) ->
 sha256_hardware_info_nif() ->
     erlang:nif_error(nif_not_loaded).
 
+siphash_uint256_nif(_K0, _K1, _Data32) ->
+    erlang:nif_error(nif_not_loaded).
+
 %% Batch verification NIFs
 batch_ecdsa_verify_nif(_Items) ->
     erlang:nif_error(nif_not_loaded).
@@ -1013,8 +1016,19 @@ siphash(K0, K1, Data) ->
 %% This is the hot path for BIP152 short txid computation.
 -spec siphash_uint256(K0 :: non_neg_integer(), K1 :: non_neg_integer(),
                       Data32 :: binary()) -> non_neg_integer().
-siphash_uint256(K0, K1, <<D0:64/little, D1:64/little,
-                          D2:64/little, D3:64/little>>) ->
+siphash_uint256(K0, K1, Data32)
+  when is_integer(K0), K0 >= 0, K0 =< 16#ffffffffffffffff,
+       is_integer(K1), K1 >= 0, K1 =< 16#ffffffffffffffff,
+       is_binary(Data32), byte_size(Data32) =:= 32 ->
+    case persistent_term:get(?NIF_LOADED, false) of
+        true -> siphash_uint256_nif(K0, K1, Data32);
+        false -> siphash_uint256_erl(K0, K1, Data32)
+    end;
+siphash_uint256(K0, K1, Data32) ->
+    siphash_uint256_erl(K0, K1, Data32).
+
+siphash_uint256_erl(K0, K1, <<D0:64/little, D1:64/little,
+                              D2:64/little, D3:64/little>>) ->
     %% Initialize state
     V0 = ?SIP_C0 bxor K0,
     V1 = ?SIP_C1 bxor K1,
@@ -1053,7 +1067,7 @@ siphash_uint256(K0, K1, <<D0:64/little, D1:64/little,
     {V0l, V1l, V2l, V3l} = sipround(sipround(sipround(sipround(
         {V0k, V1j, V2k, V3j})))),
     (V0l bxor V1l bxor V2l bxor V3l) band 16#ffffffffffffffff;
-siphash_uint256(K0, K1, Data) when byte_size(Data) =:= 32 ->
+siphash_uint256_erl(K0, K1, Data) when byte_size(Data) =:= 32 ->
     %% Fallback for non-aligned data
     siphash(K0, K1, Data).
 

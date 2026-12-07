@@ -229,6 +229,8 @@
 %% RPC stress tests, and that's accurate accounting, not a bug.
 -define(ORPHAN_LOCAL_PEER, local).
 -define(MEMPOOL_CLUSTERS, mempool_clusters). %% cluster_id -> cluster_data
+-define(MEMPOOL_TX_CLUSTER, mempool_tx_cluster). %% txid -> cluster_id (+ '$clusters_tab_id')
+-define(MEMPOOL_CLUSTERS_BY_FEE, mempool_clusters_by_fee). %% ordered {fee_rate, cluster_id} -> true
 -define(MEMPOOL_EPHEMERAL, mempool_ephemeral). %% {parent_txid, anchor_index} -> child_txid
 %% mapDeltas — txid -> i64 prioritisetransaction fee delta (signed satoshis).
 %% Mirrors Bitcoin Core CTxMemPool::mapDeltas (txmempool.h:299). A txid may
@@ -316,7 +318,8 @@
 %%% ===================================================================
 
 start_link() ->
-    gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
+    gen_server:start_link({local, ?SERVER}, ?MODULE, [],
+                          [{spawn_opt, [{fullsweep_after, 64}]}]).
 
 %% @doc AcceptToMemoryPool — canonical entry point matching Bitcoin Core naming.
 %% Validates and adds a transaction to the mempool with all policy checks
@@ -472,8 +475,19 @@ get_all_id_pairs() ->
 %% entry is visited at most once under concurrent mempool writes.
 -spec fold_id_pairs(fun(({binary(), binary()}, Acc) -> Acc), Acc) -> Acc.
 fold_id_pairs(Fun, Acc0) ->
-    MS = [{{'$1', #mempool_entry{wtxid = '$2', _ = '_'}}, [], [{{'$1', '$2'}}]}],
-    fold_id_chunks(ets:select(?MEMPOOL_TXS, MS, ?ID_SCAN_CHUNK), Fun, Acc0).
+    TxsSize = ets:info(?MEMPOOL_TXS, size),
+    WtxSize = ets:info(?MEMPOOL_WTXID, size),
+    case is_integer(TxsSize) andalso WtxSize =:= TxsSize of
+        true ->
+            MSW = [{{'$2', '$1'}, [], [{{'$1', '$2'}}]}],
+            fold_id_chunks(ets:select(?MEMPOOL_WTXID, MSW, ?ID_SCAN_CHUNK),
+                           Fun, Acc0);
+        false ->
+            MS = [{{'$1', #mempool_entry{wtxid = '$2', _ = '_'}}, [],
+                   [{{'$1', '$2'}}]}],
+            fold_id_chunks(ets:select(?MEMPOOL_TXS, MS, ?ID_SCAN_CHUNK),
+                           Fun, Acc0)
+    end.
 
 fold_id_chunks('$end_of_table', _Fun, Acc) ->
     Acc;
@@ -868,6 +882,10 @@ init([]) ->
     ensure_table(?MEMPOOL_ORPHANS_BY_PEER, [ordered_set, public, named_table]),
     ensure_table(?MEMPOOL_CLUSTERS, [set, public, named_table,
                                      {read_concurrency, true}]),
+    ensure_table(?MEMPOOL_TX_CLUSTER, [set, public, named_table,
+                                       {read_concurrency, true}]),
+    ensure_table(?MEMPOOL_CLUSTERS_BY_FEE, [ordered_set, public, named_table]),
+    ensure_cluster_indexes(),
     ensure_table(?MEMPOOL_EPHEMERAL, [set, public, named_table]),
     ensure_table(?MEMPOOL_UNBROADCAST, [set, public, named_table,
                                         {read_concurrency, true}]),
@@ -3802,25 +3820,55 @@ entry_adj_weight(Txid) ->
         _ -> 0
     end.
 
-%% @doc Find the cluster root id for a txid by scanning cluster records.
+%% @doc Find the cluster root id for a txid using the O(1) secondary index.
 %% Falls back to the txid itself if not found (conservative: no cluster).
 find_cluster_for_txid(Txid) ->
     %% Fast path: if the txid is itself a cluster root.
     case ets:lookup(?MEMPOOL_CLUSTERS, Txid) of
-        [{_, _}] -> Txid;
+        [{_, _}] ->
+            Txid;
         [] ->
-            %% Scan all clusters for membership.
-            Found = ets:foldl(
-                fun({ClusterId, CD}, Acc) ->
-                    case lists:member(Txid, CD#cluster_data.txids) of
-                        true -> {found, ClusterId};
-                        false -> Acc
-                    end
-                end, not_found, ?MEMPOOL_CLUSTERS),
-            case Found of
-                {found, Root} -> Root;
-                not_found -> Txid  %% treat as its own singleton cluster
+            case ets:info(?MEMPOOL_CLUSTERS, size) of
+                0 ->
+                    Txid;
+                undefined ->
+                    Txid;
+                _ ->
+                    ensure_cluster_indexes(),
+                    lookup_tx_cluster_indexed(Txid, true)
             end
+    end.
+
+lookup_tx_cluster_indexed(Txid, AllowResync) ->
+    case ets:lookup(?MEMPOOL_TX_CLUSTER, Txid) of
+        [{Txid, ClusterId}] ->
+            case ets:lookup(?MEMPOOL_CLUSTERS, ClusterId) of
+                [{_, #cluster_data{txids = Members}}] ->
+                    case lists:member(Txid, Members) of
+                        true ->
+                            ClusterId;
+                        false when AllowResync ->
+                            rebuild_cluster_indexes(),
+                            lookup_tx_cluster_indexed(Txid, false);
+                        false ->
+                            Txid
+                    end;
+                [] when AllowResync ->
+                    rebuild_cluster_indexes(),
+                    lookup_tx_cluster_indexed(Txid, false);
+                [] ->
+                    Txid
+            end;
+        [] when AllowResync ->
+            case ets:member(?MEMPOOL_TXS, Txid) of
+                true ->
+                    rebuild_cluster_indexes(),
+                    lookup_tx_cluster_indexed(Txid, false);
+                false ->
+                    Txid
+            end;
+        [] ->
+            Txid
     end.
 
 %% Get unique list of mempool parent txids from input list.
@@ -4399,19 +4447,19 @@ do_remove_for_block(Txids, State) ->
     %%    Core removeForBlock (txmempool.cpp:420) clears each confirmed tx's
     %%    prioritise delta via ClearPrioritisation so it does not linger and
     %%    re-apply to a later same-txid resubmission.
-    {RemovedBytes, RemovedCount, State2} = lists:foldl(
-        fun(Txid, {Bytes, Count, St}) ->
+    {RemovedBytes, RemovedCount, RemovedInPool} = lists:foldl(
+        fun(Txid, {Bytes, Count, RemAcc}) ->
             clear_prioritisation(Txid),
             case remove_entry(Txid) of
                 #mempool_entry{vsize = VSize} ->
-                    St2 = cluster_remove_tx(Txid, St),
-                    {Bytes + VSize, Count + 1, St2};
+                    {Bytes + VSize, Count + 1, [Txid | RemAcc]};
                 not_found ->
-                    {Bytes, Count, St}
+                    {Bytes, Count, RemAcc}
             end
         end,
-        {0, 0, State0},
+        {0, 0, []},
         Txids),
+    State2 = cluster_remove_txs(lists:reverse(RemovedInPool), State0),
 
     %% 1b. clean orphan pool — W103 BUG-10 fix.
     %%     Mirrors Bitcoin Core BlockConnected → m_txdownloadman.BlockConnected
@@ -4479,19 +4527,19 @@ remove_for_block_core(Txs, State) ->
     %% 1. remove confirmed transactions and update clusters (clearing each
     %%    confirmed tx's prioritise delta — Core removeForBlock
     %%    ClearPrioritisation, txmempool.cpp:420).
-    {RemovedBytes, RemovedCount, State2} = lists:foldl(
-        fun(Txid, {Bytes, Count, St}) ->
+    {RemovedBytes, RemovedCount, RemovedInPool} = lists:foldl(
+        fun(Txid, {Bytes, Count, RemAcc}) ->
             clear_prioritisation(Txid),
             case remove_entry(Txid) of
                 #mempool_entry{vsize = VSize} ->
-                    St2 = cluster_remove_tx(Txid, St),
-                    {Bytes + VSize, Count + 1, St2};
+                    {Bytes + VSize, Count + 1, [Txid | RemAcc]};
                 not_found ->
-                    {Bytes, Count, St}
+                    {Bytes, Count, RemAcc}
             end
         end,
-        {0, 0, State0},
+        {0, 0, []},
         Txids),
+    State2 = cluster_remove_txs(lists:reverse(RemovedInPool), State0),
 
     %% 1b. clean orphan pool (same as the legacy path).
     erase_orphans_for_block(Txids),
@@ -4975,16 +5023,16 @@ do_trim_to_size(MaxBytes, State, NRemoved, MaxFeeRateRemoved) ->
                             %% trackPackageRemoved — Core line 878
                             State1 = track_package_removed(RemovedRate, State),
                             NewMaxRate = max(MaxFeeRateRemoved, RemovedRate),
-                            {RemovedBytes, RemovedCount, State2} = lists:foldl(
-                                fun(RTxid, {Bytes, Count, St}) ->
+                            {RemovedBytes, RemovedCount, RemovedNow, State2a} = lists:foldl(
+                                fun(RTxid, {Bytes, Count, RemAcc, St}) ->
                                     case remove_entry_with_zmq(RTxid, mempool_remove, St) of
                                         {#mempool_entry{vsize = VSize}, St2} ->
-                                            St3 = cluster_remove_tx(RTxid, St2),
-                                            {Bytes + VSize, Count + 1, St3};
+                                            {Bytes + VSize, Count + 1, [RTxid | RemAcc], St2};
                                         {not_found, St2} ->
-                                            {Bytes, Count, St2}
+                                            {Bytes, Count, RemAcc, St2}
                                     end
-                                end, {0, 0, State1}, AllRemove),
+                                end, {0, 0, [], State1}, AllRemove),
+                            State2 = cluster_remove_txs(lists:reverse(RemovedNow), State2a),
                             State3 = State2#state{
                                 total_bytes = max(0, State2#state.total_bytes - RemovedBytes),
                                 total_count = max(0, State2#state.total_count - RemovedCount)
@@ -5039,27 +5087,40 @@ floor_div(N, D) when D > 0 ->
         false -> Q
     end.
 
-%% @doc Find the cluster with the lowest aggregate fee rate.
+%% @doc Find the cluster with the lowest aggregate fee rate via ordered ETS index.
 find_worst_cluster() ->
-    AllClusters = ets:tab2list(?MEMPOOL_CLUSTERS),
-    case AllClusters of
-        [] ->
+    case ets:info(?MEMPOOL_CLUSTERS, size) of
+        0 ->
+            not_found;
+        undefined ->
             not_found;
         _ ->
-            lists:foldl(
-                fun({Id, Data}, Worst) ->
-                    case Worst of
-                        not_found ->
-                            {Id, Data};
-                        {_, WorstData} ->
-                            case Data#cluster_data.fee_rate < WorstData#cluster_data.fee_rate of
-                                true -> {Id, Data};
-                                false -> Worst
-                            end
-                    end
-                end,
-                not_found,
-                AllClusters)
+            ensure_cluster_indexes(),
+            find_worst_cluster_indexed(true)
+    end.
+
+find_worst_cluster_indexed(AllowResync) ->
+    case ets:first(?MEMPOOL_CLUSTERS_BY_FEE) of
+        '$end_of_table' ->
+            case AllowResync andalso ets:info(?MEMPOOL_CLUSTERS, size) > 0 of
+                true ->
+                    rebuild_cluster_indexes(),
+                    find_worst_cluster_indexed(false);
+                false ->
+                    not_found
+            end;
+        {FeeRate, ClusterId} ->
+            case ets:lookup(?MEMPOOL_CLUSTERS, ClusterId) of
+                [{ClusterId, #cluster_data{fee_rate = ActualRate} = CD}]
+                  when ActualRate =:= FeeRate ->
+                    {ClusterId, CD};
+                _ when AllowResync ->
+                    rebuild_cluster_indexes(),
+                    find_worst_cluster_indexed(false);
+                _ ->
+                    ets:delete(?MEMPOOL_CLUSTERS_BY_FEE, {FeeRate, ClusterId}),
+                    find_worst_cluster_indexed(false)
+            end
     end.
 
 %% Expire transactions older than 14 days (336 hours).
@@ -5074,51 +5135,49 @@ find_worst_cluster() ->
 %%      expired roots isn't double-removed.
 do_expire_old(State) ->
     CutoffTime = erlang:system_time(second) - (?MEMPOOL_EXPIRY_HOURS * 3600),
-    AllEntries = ets:tab2list(?MEMPOOL_TXS),
+    MS = [{{'$1', #mempool_entry{time_added = '$2', _ = '_'}},
+           [{'<', '$2', CutoffTime}],
+           ['$1']}],
+    DirectlyExpired = ets:select(?MEMPOOL_TXS, MS),
+    case DirectlyExpired of
+        [] ->
+            {0, State};
+        _ ->
+            %% Expand to include all descendants of expired txs (Core
+            %% CalculateDescendants, lines 821-824). Deduplicate so no tx
+            %% appears twice in AllExpired.
+            AllExpired = lists:usort(lists:flatmap(
+                fun(Txid) ->
+                    [Txid | get_all_descendants(Txid)]
+                end,
+                DirectlyExpired)),
 
-    %% Collect the directly-expired txids first (Core's `toremove` set, line 817-820).
-    DirectlyExpired = lists:filtermap(
-        fun({Txid, Entry}) ->
-            case Entry#mempool_entry.time_added < CutoffTime of
-                true  -> {true, Txid};
-                false -> false
-            end
-        end,
-        AllEntries),
+            %% Remove with ZMQ notification.
+            {ExpiredCount, ExpiredBytes, ExpiredRemoved, State2a} = lists:foldl(
+                fun(Txid, {Count, Bytes, RemAcc, St}) ->
+                    case remove_entry_with_zmq(Txid, mempool_remove, St) of
+                        {#mempool_entry{vsize = VSize}, St2} ->
+                            {Count + 1, Bytes + VSize, [Txid | RemAcc], St2};
+                        {not_found, St2} ->
+                            {Count, Bytes, RemAcc, St2}
+                    end
+                end,
+                {0, 0, [], State},
+                AllExpired),
+            State2 = cluster_remove_txs(lists:reverse(ExpiredRemoved), State2a),
 
-    %% Expand to include all descendants of expired txs (Core CalculateDescendants,
-    %% lines 821-824).  Deduplicate so no tx appears twice in AllExpired.
-    AllExpired = lists:usort(lists:flatmap(
-        fun(Txid) ->
-            [Txid | get_all_descendants(Txid)]
-        end,
-        DirectlyExpired)),
-
-    %% Remove with ZMQ notification.
-    {ExpiredCount, ExpiredBytes, State2} = lists:foldl(
-        fun(Txid, {Count, Bytes, St}) ->
-            case remove_entry_with_zmq(Txid, mempool_remove, St) of
-                {#mempool_entry{vsize = VSize}, St2} ->
-                    St3 = cluster_remove_tx(Txid, St2),
-                    {Count + 1, Bytes + VSize, St3};
-                {not_found, St2} ->
-                    {Count, Bytes, St2}
-            end
-        end,
-        {0, 0, State},
-        AllExpired),
-
-    case ExpiredCount > 0 of
-        true ->
-            logger:debug("mempool: expired ~B old txs (~B vB)",
-                         [ExpiredCount, ExpiredBytes]);
-        false -> ok
-    end,
-    State3 = State2#state{
-        total_bytes = max(0, State2#state.total_bytes - ExpiredBytes),
-        total_count = max(0, State2#state.total_count - ExpiredCount)
-    },
-    {length(DirectlyExpired), State3}.
+            case ExpiredCount > 0 of
+                true ->
+                    logger:debug("mempool: expired ~B old txs (~B vB)",
+                                 [ExpiredCount, ExpiredBytes]);
+                false -> ok
+            end,
+            State3 = State2#state{
+                total_bytes = max(0, State2#state.total_bytes - ExpiredBytes),
+                total_count = max(0, State2#state.total_count - ExpiredCount)
+            },
+            {length(DirectlyExpired), State3}
+    end.
 
 do_expire_orphans() ->
     Now = erlang:system_time(second),
@@ -6076,33 +6135,48 @@ add_to_cluster(Txid, _Fee, _VSize, ClusterId, #state{union_find = UF} = State) -
     %% Add to union-find
     UF2 = maps:put(Txid, ClusterId, UF),
 
-    %% Update cluster
-    recompute_cluster(ClusterId, UF2),
+    %% Update cluster directly from its cached member list (O(|Cluster|))
+    case ets:lookup(?MEMPOOL_CLUSTERS, ClusterId) of
+        [{_, #cluster_data{txids = OldMembers}}] ->
+            Members = case lists:member(Txid, OldMembers) of
+                true -> OldMembers;
+                false -> [Txid | OldMembers]
+            end,
+            recompute_cluster_members(ClusterId, Members);
+        [] ->
+            recompute_cluster(ClusterId, UF2)
+    end,
 
     State#state{union_find = UF2}.
 
 %% @doc Merge multiple clusters and add a new transaction.
 merge_clusters_and_add(Txid, _Fee, _VSize, ClusterIds, #state{union_find = UF, cluster_count = CC} = State) ->
     [FirstCluster | RestClusters] = ClusterIds,
+    FirstMembers = case ets:lookup(?MEMPOOL_CLUSTERS, FirstCluster) of
+        [{_, FCD}] -> FCD#cluster_data.txids;
+        [] -> undefined
+    end,
 
     %% Merge all clusters into the first one
-    UF2 = lists:foldl(
-        fun(OtherCluster, UFAcc) ->
+    {UF2, RestMembersOk, RestMembers} = lists:foldl(
+        fun(OtherCluster, {UFAcc, OkAcc, MemAcc}) ->
             %% Get all members of OtherCluster
             case ets:lookup(?MEMPOOL_CLUSTERS, OtherCluster) of
                 [{_, ClusterData}] ->
+                    Members = ClusterData#cluster_data.txids,
                     %% Update union-find to point all members to FirstCluster
-                    lists:foldl(
+                    UFAcc2 = lists:foldl(
                         fun(MemberTxid, UF3) ->
                             maps:put(MemberTxid, FirstCluster, UF3)
                         end,
                         UFAcc,
-                        ClusterData#cluster_data.txids);
+                        Members),
+                    {UFAcc2, OkAcc, Members ++ MemAcc};
                 [] ->
-                    UFAcc
+                    {UFAcc, false, MemAcc}
             end
         end,
-        UF,
+        {UF, FirstMembers =/= undefined, []},
         RestClusters),
 
     %% Add new txid to first cluster
@@ -6113,20 +6187,33 @@ merge_clusters_and_add(Txid, _Fee, _VSize, ClusterIds, #state{union_find = UF, c
         cluster_drop(CId)
     end, RestClusters),
 
-    %% Recompute the merged cluster
-    recompute_cluster(FirstCluster, UF3),
+    %% Recompute the merged cluster in O(|Cluster|)
+    case RestMembersOk of
+        true ->
+            AllMembers = lists:usort([Txid | FirstMembers ++ RestMembers]),
+            recompute_cluster_members(FirstCluster, AllMembers);
+        false ->
+            recompute_cluster(FirstCluster, UF3)
+    end,
 
     %% Update cluster count (merged n clusters into 1, added new tx)
     NewCC = CC - length(RestClusters),
 
     State#state{union_find = UF3, cluster_count = NewCC}.
 
-%% @doc Recompute cluster data after modification.
+%% @doc Recompute cluster data after modification (O(|Cluster|) via cached
+%% members when present, falling back to UnionFind scan only if uncached).
 recompute_cluster(ClusterId, UnionFind) ->
-    %% Find all members of this cluster
-    AllTxids = [T || T <- maps:keys(UnionFind),
-                     element(1, uf_find(T, UnionFind)) =:= ClusterId],
+    AllTxids = case ets:lookup(?MEMPOOL_CLUSTERS, ClusterId) of
+        [{_, #cluster_data{txids = CachedTxids}}] when CachedTxids =/= [] ->
+            CachedTxids;
+        _ ->
+            [T || T <- maps:keys(UnionFind),
+                  element(1, uf_find(T, UnionFind)) =:= ClusterId]
+    end,
+    recompute_cluster_members(ClusterId, AllTxids).
 
+recompute_cluster_members(ClusterId, AllTxids) ->
     %% Check cluster size limit — should never trigger post-acceptance because
     %% check_cluster_limits/2 guards at admission time; defensive belt-and-suspenders.
     case length(AllTxids) > ?MAX_CLUSTER_SIZE of
@@ -6149,6 +6236,45 @@ recompute_cluster(ClusterId, UnionFind) ->
             },
             cluster_store(ClusterId, ClusterData)
     end.
+
+%% @doc Remove a batch of transactions from the cluster system, updating each
+%% affected cluster once instead of k times when k members leave together.
+-spec cluster_remove_txs([binary()], #state{}) -> #state{}.
+cluster_remove_txs([], State) ->
+    State;
+cluster_remove_txs([SingleTxid], State) ->
+    cluster_remove_tx(SingleTxid, State);
+cluster_remove_txs(Txids, #state{union_find = UF0} = State) ->
+    {ByCluster, PresentTxids, UF1} = lists:foldl(
+        fun(Txid, {MapAcc, PresAcc, UFAcc}) ->
+            case maps:is_key(Txid, UFAcc) of
+                false ->
+                    {MapAcc, PresAcc, UFAcc};
+                true ->
+                    {ClusterId, UFAcc2} = uf_find(Txid, UFAcc),
+                    Prev = maps:get(ClusterId, MapAcc, []),
+                    {maps:put(ClusterId, [Txid | Prev], MapAcc),
+                     [Txid | PresAcc],
+                     UFAcc2}
+            end
+        end,
+        {#{}, [], UF0},
+        Txids),
+    UF2 = maps:without(PresentTxids, UF1),
+    maps:fold(
+        fun(ClusterId, RemovedList, AccState) ->
+            case ets:lookup(?MEMPOOL_CLUSTERS, ClusterId) of
+                [{_, #cluster_data{txids = OldMembers}}] ->
+                    RemSet = sets:from_list(RemovedList, [{version, 2}]),
+                    Remaining = [M || M <- OldMembers,
+                                      not sets:is_element(M, RemSet)],
+                    handle_cluster_after_removal(ClusterId, Remaining, AccState);
+                [] ->
+                    AccState
+            end
+        end,
+        State#state{union_find = UF2},
+        ByCluster).
 
 %% @doc Remove a transaction from the cluster system.
 %% May split a cluster if the removed tx was connecting parts.
@@ -6173,20 +6299,38 @@ cluster_remove_tx(Txid, #state{union_find = UF} = State) ->
             end
     end.
 
-%% @doc Handle cluster state after a transaction is removed.
+%% @doc Handle cluster state after transaction(s) are removed.
 handle_cluster_after_removal(ClusterId, [], #state{cluster_count = CC} = State) ->
     %% Cluster is now empty - delete it
     cluster_drop(ClusterId),
-    State#state{cluster_count = CC - 1};
-handle_cluster_after_removal(ClusterId, RemainingTxids, State) ->
+    State#state{cluster_count = max(0, CC - 1)};
+handle_cluster_after_removal(ClusterId, RemainingTxids,
+                             #state{union_find = UF} = State) ->
     %% Check if cluster needs to be split
     Components = find_connected_components(RemainingTxids),
-    case length(Components) of
-        1 ->
-            %% Still one connected component - just recompute
-            recompute_cluster(ClusterId, State#state.union_find),
-            State;
-        N when N > 1 ->
+    case Components of
+        [SingleComponent] ->
+            %% Still one connected component: re-point members directly to the
+            %% active cluster root (re-rooting if ClusterId itself was removed).
+            case lists:member(ClusterId, SingleComponent) of
+                true ->
+                    UF2 = lists:foldl(
+                        fun(T, Acc) -> maps:put(T, ClusterId, Acc) end,
+                        UF,
+                        SingleComponent),
+                    recompute_cluster_members(ClusterId, SingleComponent),
+                    State#state{union_find = UF2};
+                false ->
+                    [NewClusterId | _] = SingleComponent,
+                    cluster_drop(ClusterId),
+                    UF2 = lists:foldl(
+                        fun(T, Acc) -> maps:put(T, NewClusterId, Acc) end,
+                        UF,
+                        SingleComponent),
+                    recompute_cluster_members(NewClusterId, SingleComponent),
+                    State#state{union_find = UF2}
+            end;
+        _ ->
             %% Split into multiple clusters
             split_cluster(ClusterId, Components, State)
     end.
@@ -6278,8 +6422,8 @@ split_cluster(OldClusterId, Components, #state{union_find = UF, cluster_count = 
                 end,
                 UFAcc,
                 Component),
-            %% Recompute cluster
-            recompute_cluster(NewClusterId, UFAcc2),
+            %% Recompute cluster directly from known component members
+            recompute_cluster_members(NewClusterId, Component),
             {UFAcc2, CountAcc + 1}
         end,
         {UF, 0},
@@ -6924,15 +7068,162 @@ txgraph_cluster_usage(N, Chunks) when N > 1 ->
         + N * ?TXGRAPH_ENTRY
         + Chunks * malloc_usage(?TXGRAPH_CHUNK_NODE).
 
-%% Store / drop a cluster record, keeping the TxGraph usage term in step.
-%% Every write to ?MEMPOOL_CLUSTERS goes through these two.
-cluster_store(ClusterId, #cluster_data{txids = Txids} = ClusterData) ->
+%% Store / drop a cluster record, keeping the TxGraph usage term and the
+%% secondary member / feerate ETS indexes in step.
+%% Every production write to ?MEMPOOL_CLUSTERS goes through these two; tests
+%% that recreate or populate ?MEMPOOL_CLUSTERS directly self-sync on demand via
+%% ensure_cluster_indexes/0.
+cluster_store(ClusterId,
+              #cluster_data{txids = Txids, fee_rate = FeeRate} = ClusterData) ->
+    ClustersTabId = ets:info(?MEMPOOL_CLUSTERS, id),
+    PrevSize = ets:info(?MEMPOOL_CLUSTERS, size),
+    OldEntry = ets:lookup(?MEMPOOL_CLUSTERS, ClusterId),
     ets:insert(?MEMPOOL_CLUSTERS, {ClusterId, ClusterData}),
+    case ClustersTabId of
+        undefined ->
+            ok;
+        _ ->
+            ensure_cluster_index_tables(),
+            SyncedId = case ets:lookup(?MEMPOOL_TX_CLUSTER, '$clusters_tab_id') of
+                [{'$clusters_tab_id', Id}] -> Id;
+                _ -> undefined
+            end,
+            case SyncedId =:= ClustersTabId of
+                true ->
+                    case OldEntry of
+                        [{_, #cluster_data{txids = OldTxids,
+                                           fee_rate = OldRate}}] ->
+                            ets:delete(?MEMPOOL_CLUSTERS_BY_FEE,
+                                       {OldRate, ClusterId}),
+                            lists:foreach(
+                                fun(OldT) ->
+                                    case lists:member(OldT, Txids) of
+                                        true ->
+                                            ok;
+                                        false ->
+                                            case ets:lookup(?MEMPOOL_TX_CLUSTER,
+                                                            OldT) of
+                                                [{OldT, ClusterId}] ->
+                                                    ets:delete(?MEMPOOL_TX_CLUSTER,
+                                                               OldT);
+                                                _ ->
+                                                    ok
+                                            end
+                                    end
+                                end,
+                                OldTxids);
+                        [] ->
+                            ok
+                    end,
+                    ets:insert(?MEMPOOL_CLUSTERS_BY_FEE,
+                               {{FeeRate, ClusterId}, true}),
+                    case Txids of
+                        [] -> ok;
+                        _ ->
+                            ets:insert(?MEMPOOL_TX_CLUSTER,
+                                       [{T, ClusterId} || T <- Txids])
+                    end;
+                false when PrevSize =:= 0 ->
+                    ets:delete_all_objects(?MEMPOOL_TX_CLUSTER),
+                    ets:delete_all_objects(?MEMPOOL_CLUSTERS_BY_FEE),
+                    ets:insert(?MEMPOOL_TX_CLUSTER,
+                               {'$clusters_tab_id', ClustersTabId}),
+                    ets:insert(?MEMPOOL_CLUSTERS_BY_FEE,
+                               {{FeeRate, ClusterId}, true}),
+                    case Txids of
+                        [] -> ok;
+                        _ ->
+                            ets:insert(?MEMPOOL_TX_CLUSTER,
+                                       [{T, ClusterId} || T <- Txids])
+                    end;
+                false ->
+                    ok
+            end
+    end,
     set_txgraph_excess(ClusterId, txgraph_excess(Txids)).
 
 cluster_drop(ClusterId) ->
+    OldEntry = case ets:info(?MEMPOOL_CLUSTERS) of
+        undefined -> [];
+        _ -> ets:lookup(?MEMPOOL_CLUSTERS, ClusterId)
+    end,
     ets:delete(?MEMPOOL_CLUSTERS, ClusterId),
+    case OldEntry of
+        [{_, #cluster_data{txids = OldTxids, fee_rate = OldRate}}] ->
+            case ets:info(?MEMPOOL_CLUSTERS_BY_FEE) of
+                undefined -> ok;
+                _ -> ets:delete(?MEMPOOL_CLUSTERS_BY_FEE, {OldRate, ClusterId})
+            end,
+            case ets:info(?MEMPOOL_TX_CLUSTER) of
+                undefined ->
+                    ok;
+                _ ->
+                    lists:foreach(
+                        fun(T) ->
+                            case ets:lookup(?MEMPOOL_TX_CLUSTER, T) of
+                                [{T, ClusterId}] ->
+                                    ets:delete(?MEMPOOL_TX_CLUSTER, T);
+                                _ ->
+                                    ok
+                            end
+                        end,
+                        OldTxids)
+            end;
+        [] ->
+            ok
+    end,
     set_txgraph_excess(ClusterId, 0).
+
+ensure_cluster_index_tables() ->
+    ensure_table(?MEMPOOL_TX_CLUSTER, [set, public, named_table,
+                                       {read_concurrency, true}]),
+    ensure_table(?MEMPOOL_CLUSTERS_BY_FEE, [ordered_set, public, named_table]),
+    ok.
+
+ensure_cluster_indexes() ->
+    case ets:info(?MEMPOOL_CLUSTERS, id) of
+        undefined ->
+            ok;
+        ClustersTabId ->
+            ensure_cluster_index_tables(),
+            ClustersSize = ets:info(?MEMPOOL_CLUSTERS, size),
+            ByFeeSize = ets:info(?MEMPOOL_CLUSTERS_BY_FEE, size),
+            SyncedId = case ets:lookup(?MEMPOOL_TX_CLUSTER, '$clusters_tab_id') of
+                [{'$clusters_tab_id', Id}] -> Id;
+                _ -> undefined
+            end,
+            case SyncedId =:= ClustersTabId andalso ByFeeSize =:= ClustersSize of
+                true -> ok;
+                false -> rebuild_cluster_indexes()
+            end
+    end.
+
+rebuild_cluster_indexes() ->
+    case ets:info(?MEMPOOL_CLUSTERS, id) of
+        undefined ->
+            ok;
+        ClustersTabId ->
+            ensure_cluster_index_tables(),
+            ets:delete_all_objects(?MEMPOOL_TX_CLUSTER),
+            ets:delete_all_objects(?MEMPOOL_CLUSTERS_BY_FEE),
+            ets:insert(?MEMPOOL_TX_CLUSTER, {'$clusters_tab_id', ClustersTabId}),
+            ets:foldl(
+                fun({ClusterId, #cluster_data{txids = Txids, fee_rate = FeeRate}},
+                    ok) ->
+                    ets:insert(?MEMPOOL_CLUSTERS_BY_FEE,
+                               {{FeeRate, ClusterId}, true}),
+                    case Txids of
+                        [] -> ok;
+                        _ ->
+                            ets:insert(?MEMPOOL_TX_CLUSTER,
+                                       [{T, ClusterId} || T <- Txids]),
+                            ok
+                    end
+                end,
+                ok,
+                ?MEMPOOL_CLUSTERS),
+            ok
+    end.
 
 set_txgraph_excess(ClusterId, New) ->
     Key = {txgraph_excess, ClusterId},
