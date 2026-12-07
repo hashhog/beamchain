@@ -473,8 +473,9 @@ handle_cast_now(Msg, State) ->
 handle_cast_1({start_sync, Opts}, #state{status = idle,
                                          assume_valid = AV} = State0) ->
     %% Every re-plan (re-arm from complete, stale-tip rebuild) comes through
-    %% here: no prepared worker may survive into the new plan.
-    State = cancel_prepared(State0),
+    %% here: no prepared worker or non-syncing stall timer may survive into
+    %% the new plan.
+    State = cancel_timers(cancel_prepared(State0)),
     TargetHeight = clamp_to_header_tip(maps:get(target_height, Opts, 0)),
     ProgressCb = maps:get(progress_cb, Opts, undefined),
 
@@ -678,12 +679,21 @@ handle_cast_1({block, Peer, Block}, State) ->
     State2 = handle_unsolicited_block(Peer, Block, State),
     {noreply, State2};
 
-handle_cast_1({notfound, Peer, Items}, #state{status = syncing} = State) ->
-    State2 = handle_notfound_items(Peer, Items, State),
-    State3 = fill_pipeline(State2),
+handle_cast_1({notfound, Peer, Items}, State) ->
+    {State2, DroppedPairs} = handle_notfound_items(Peer, Items, State),
+    State3 = case State2#state.status of
+        syncing ->
+            fill_pipeline(State2);
+        _ ->
+            SReassigned = lists:foldl(
+                fun({Height, Hash}, Acc) ->
+                    reassign_unsolicited_block(Height, Hash, Acc)
+                end,
+                State2,
+                lists:keysort(1, DroppedPairs)),
+            sync_unsolicited_stall_timer(SReassigned)
+    end,
     {noreply, State3};
-handle_cast_1({notfound, _Peer, _Items}, State) ->
-    {noreply, State};
 
 handle_cast_1({peer_connected, Peer, Info}, State) ->
     Peers = maps:put(Peer, Info, State#state.peers),
@@ -793,8 +803,10 @@ handle_info(stall_check, #state{status = syncing,
             State4#state{stuck_ticks = 0, stuck_height = -1}
     end,
     {noreply, State5};
-handle_info(stall_check, State) ->
-    {noreply, State#state{stall_timer = undefined}};
+handle_info(stall_check, State0) ->
+    State1 = State0#state{stall_timer = undefined},
+    State2 = check_unsolicited_stalls(State1),
+    {noreply, sync_unsolicited_stall_timer(State2)};
 
 handle_info(progress_tick, #state{status = syncing} = State) ->
     report_progress(State),
@@ -1320,22 +1332,18 @@ get_available_peers(#state{next_to_validate = NextH} = State) ->
     get_available_peers(NextH, State).
 
 get_available_peers(ReqHeight, #state{peer_stats = PeerStats, peers = Peers}) ->
-    Ranked = lists:filtermap(fun({Pid, Stats}) ->
-        case maps:find(Pid, Peers) of
-            {ok, Info} ->
-                IsFeeler = maps:get(conn_type, Info, full_relay) =:= feeler,
-                HasCap = Stats#peer_stats.in_flight_count < ?MAX_PER_PEER,
-                HasHeight = peer_has_height(Info, ReqHeight),
-                case (not IsFeeler) andalso HasCap andalso HasHeight of
-                    true ->
-                        {true, {peer_sort_key(Pid, Info, Stats), Pid}};
-                    false ->
-                        false
-                end;
-            error ->
+    Ranked = lists:filtermap(fun({Pid, Info}) ->
+        Stats = maps:get(Pid, PeerStats, #peer_stats{}),
+        IsFeeler = maps:get(conn_type, Info, full_relay) =:= feeler,
+        HasCap = Stats#peer_stats.in_flight_count < ?MAX_PER_PEER,
+        HasHeight = peer_has_height(Info, ReqHeight),
+        case (not IsFeeler) andalso HasCap andalso HasHeight of
+            true ->
+                {true, {peer_sort_key(Pid, Info, Stats), Pid}};
+            false ->
                 false
         end
-    end, maps:to_list(PeerStats)),
+    end, maps:to_list(Peers)),
     [Pid || {_Key, Pid} <- lists:sort(Ranked)].
 
 peer_advertised_height(Info) when is_map(Info) ->
@@ -2854,35 +2862,249 @@ handle_stall(Height, Peer, #state{in_flight = InFlight,
 %%% ===================================================================
 
 %% Handle notfound response — peer doesn't have the requested blocks.
-%% Re-queue those blocks for download from other peers.
+%% Drops that peer's pending_compact entry, clears cmpct_attempted and the
+%% matching in_flight row, records notfound_from, and returns any unsolicited
+%% {Height, Hash} pairs that need immediate reassignment outside syncing.
 handle_notfound_items(Peer, Items, State) ->
-    lists:foldl(fun({_Type, Hash}, AccState) ->
-        case maps:find(Hash, AccState#state.hash_to_height) of
-            {ok, Height} ->
-                %% Remove from in_flight and reverse index, re-queue
-                InFlight2 = maps:remove(Height, AccState#state.in_flight),
-                H2H2 = maps:remove(Hash, AccState#state.hash_to_height),
-                Queue = [Height | AccState#state.download_queue],
-                AllStats = decrement_peer_in_flight(Peer,
-                    AccState#state.peer_stats),
-                NF = AccState#state.notfound_from,
-                NF2 = maps:put(Hash, lists:usort([Peer | maps:get(Hash, NF, [])]),
-                               NF),
-                AccState#state{
-                    in_flight = InFlight2,
-                    hash_to_height = H2H2,
-                    pending_compact = maps:remove(Hash,
-                                                  AccState#state.pending_compact),
-                    cmpct_attempted = maps:remove(Hash,
-                                                  AccState#state.cmpct_attempted),
-                    download_queue = Queue,
-                    peer_stats = AllStats,
-                    notfound_from = NF2
-                };
+    lists:foldl(fun(Item, {AccState, DroppedAcc}) ->
+        case notfound_item_hash(Item) of
+            {ok, Hash} ->
+                handle_notfound_hash(Peer, Hash, AccState, DroppedAcc);
             error ->
-                AccState
+                {AccState, DroppedAcc}
         end
-    end, State, Items).
+    end, {State, []}, Items).
+
+notfound_item_hash({_Type, Hash}) when is_binary(Hash) -> {ok, Hash};
+notfound_item_hash(#{hash := Hash}) when is_binary(Hash) -> {ok, Hash};
+notfound_item_hash(_) -> error.
+
+add_notfound_peer(Hash, Peer, NF) ->
+    maps:put(Hash, lists:usort([Peer | maps:get(Hash, NF, [])]), NF).
+
+drop_peer_pending_compact_hash(Peer, Hash, PC) ->
+    case maps:find(Hash, PC) of
+        {ok, {_PS, _At, P}} when P =:= Peer ->
+            {maps:remove(Hash, PC), true};
+        _ ->
+            {PC, false}
+    end.
+
+resolve_known_block_height(Hash, #state{hash_to_height = H2H}) ->
+    case maps:find(Hash, H2H) of
+        {ok, H} ->
+            {ok, H};
+        error ->
+            case catch beamchain_db:get_block_index_by_hash(Hash) of
+                {ok, #{height := H}} when is_integer(H), H >= 0 -> {ok, H};
+                _ -> unknown
+            end
+    end.
+
+handle_notfound_hash(Peer, Hash, AccState, DroppedAcc) ->
+    {PC2, DroppedPending} = drop_peer_pending_compact_hash(
+                                Peer, Hash, AccState#state.pending_compact),
+    case maps:find(Hash, AccState#state.hash_to_height) of
+        {ok, Height} ->
+            NF2 = add_notfound_peer(Hash, Peer, AccState#state.notfound_from),
+            case maps:find(Height, AccState#state.in_flight) of
+                {ok, {ReqPeer, _ReqAt, Hash}} when ReqPeer =:= Peer ->
+                    InFlight2 = maps:remove(Height, AccState#state.in_flight),
+                    H2H2 = maps:remove(Hash, AccState#state.hash_to_height),
+                    AllStats = decrement_peer_in_flight(
+                                   Peer, AccState#state.peer_stats),
+                    CA2 = case maps:is_key(Hash, PC2) of
+                        true -> AccState#state.cmpct_attempted;
+                        false -> maps:remove(Hash, AccState#state.cmpct_attempted)
+                    end,
+                    case AccState#state.status of
+                        syncing ->
+                            Queue2 = [Height |
+                                      lists:delete(Height,
+                                                   AccState#state.download_queue)],
+                            {AccState#state{in_flight = InFlight2,
+                                            hash_to_height = H2H2,
+                                            pending_compact = PC2,
+                                            cmpct_attempted = CA2,
+                                            download_queue = Queue2,
+                                            peer_stats = AllStats,
+                                            notfound_from = NF2},
+                             DroppedAcc};
+                        _ ->
+                            {AccState#state{in_flight = InFlight2,
+                                            hash_to_height = H2H2,
+                                            pending_compact = PC2,
+                                            cmpct_attempted = CA2,
+                                            peer_stats = AllStats,
+                                            notfound_from = NF2},
+                             [{Height, Hash} | DroppedAcc]}
+                    end;
+                {ok, {_OtherPeer, _ReqAt, Hash}} ->
+                    {AccState#state{pending_compact = PC2,
+                                    notfound_from = NF2},
+                     DroppedAcc};
+                _ ->
+                    H2H2 = maps:remove(Hash, AccState#state.hash_to_height),
+                    CA2 = case maps:is_key(Hash, PC2) of
+                        true -> AccState#state.cmpct_attempted;
+                        false -> maps:remove(Hash, AccState#state.cmpct_attempted)
+                    end,
+                    {AccState#state{hash_to_height = H2H2,
+                                    pending_compact = PC2,
+                                    cmpct_attempted = CA2,
+                                    notfound_from = NF2},
+                     DroppedAcc}
+            end;
+        error when DroppedPending ->
+            NF2 = add_notfound_peer(Hash, Peer, AccState#state.notfound_from),
+            CA2 = maps:remove(Hash, AccState#state.cmpct_attempted),
+            State1 = AccState#state{pending_compact = PC2,
+                                    cmpct_attempted = CA2,
+                                    notfound_from = NF2},
+            case resolve_known_block_height(Hash, State1) of
+                {ok, Height} ->
+                    case maps:is_key(Height, State1#state.in_flight)
+                         orelse maps:is_key(Height, State1#state.downloaded) of
+                        true ->
+                            {State1, DroppedAcc};
+                        false when State1#state.status =:= syncing ->
+                            Queue2 = [Height |
+                                      lists:delete(Height,
+                                                   State1#state.download_queue)],
+                            {State1#state{download_queue = Queue2}, DroppedAcc};
+                        false ->
+                            {State1, [{Height, Hash} | DroppedAcc]}
+                    end;
+                unknown ->
+                    {State1, DroppedAcc}
+            end;
+        error ->
+            {AccState, DroppedAcc}
+    end.
+
+unsolicited_timeout_ms() ->
+    case application:get_env(beamchain, unsolicited_block_timeout_ms,
+                             ?INITIAL_TIMEOUT_MS) of
+        Ms when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> ?INITIAL_TIMEOUT_MS
+    end.
+
+sync_unsolicited_stall_timer(#state{status = syncing} = State) ->
+    State;
+sync_unsolicited_stall_timer(#state{stall_timer = ST} = State) ->
+    case earliest_unsolicited_request_at(State) of
+        undefined ->
+            case ST of
+                undefined ->
+                    State;
+                _ ->
+                    erlang:cancel_timer(ST),
+                    receive stall_check -> ok after 0 -> ok end,
+                    State#state{stall_timer = undefined}
+            end;
+        EarliestReqAt ->
+            case ST of
+                undefined ->
+                    Now = erlang:monotonic_time(millisecond),
+                    Delay = max(1,
+                                (EarliestReqAt + unsolicited_timeout_ms())
+                                - Now + 1),
+                    Timer = erlang:send_after(Delay, self(), stall_check),
+                    State#state{stall_timer = Timer};
+                _ ->
+                    State
+            end
+    end.
+
+earliest_unsolicited_request_at(#state{in_flight = IF,
+                                       pending_compact = PC}) ->
+    IFT = [ReqAt || {_Peer, ReqAt, _Hash} <- maps:values(IF)],
+    PCT = [ReqAt || {_PS, ReqAt, _Peer} <- maps:values(PC)],
+    case IFT ++ PCT of
+        [] -> undefined;
+        Times -> lists:min(Times)
+    end.
+
+check_unsolicited_stalls(State0) ->
+    Now = erlang:monotonic_time(millisecond),
+    TimeoutMs = unsolicited_timeout_ms(),
+    {State1, DroppedIF} = expire_unsolicited_in_flight(Now, TimeoutMs, State0),
+    {State2, DroppedPC} = expire_unsolicited_pending_compact(Now, TimeoutMs,
+                                                             State1),
+    Dropped = lists:usort(DroppedIF ++ DroppedPC),
+    lists:foldl(
+        fun({Height, Hash}, Acc) ->
+            reassign_unsolicited_block(Height, Hash, Acc)
+        end,
+        State2,
+        Dropped).
+
+expire_unsolicited_in_flight(Now, TimeoutMs, State0) ->
+    Expired = lists:keysort(
+        1,
+        [{Height, Peer, Hash}
+         || {Height, {Peer, ReqAt, Hash}}
+                <- maps:to_list(State0#state.in_flight),
+            Now - ReqAt >= TimeoutMs]),
+    lists:foldl(
+        fun({Height, Peer, Hash}, {Acc, DroppedAcc}) ->
+            InFlight2 = maps:remove(Height, Acc#state.in_flight),
+            H2H2 = maps:remove(Hash, Acc#state.hash_to_height),
+            PC2 = maps:remove(Hash, Acc#state.pending_compact),
+            CA2 = maps:remove(Hash, Acc#state.cmpct_attempted),
+            NF2 = add_notfound_peer(Hash, Peer, Acc#state.notfound_from),
+            Stats0 = maps:get(Peer, Acc#state.peer_stats, #peer_stats{}),
+            Stats1 = Stats0#peer_stats{
+                stall_count = Stats0#peer_stats.stall_count + 1,
+                in_flight_count = max(0, Stats0#peer_stats.in_flight_count - 1)
+            },
+            AllStats2 = maps:put(Peer, Stats1, Acc#state.peer_stats),
+            beamchain_peer:add_misbehavior(Peer, 50),
+            case Stats1#peer_stats.stall_count >= 3 of
+                true -> beamchain_peer:disconnect(Peer);
+                false -> ok
+            end,
+            {Acc#state{in_flight = InFlight2,
+                       hash_to_height = H2H2,
+                       pending_compact = PC2,
+                       cmpct_attempted = CA2,
+                       peer_stats = AllStats2,
+                       notfound_from = NF2},
+             [{Height, Hash} | DroppedAcc]}
+        end,
+        {State0, []},
+        Expired).
+
+expire_unsolicited_pending_compact(Now, TimeoutMs, State0) ->
+    Expired = [{Hash, Peer}
+               || {Hash, {_PS, ReqAt, Peer}}
+                      <- maps:to_list(State0#state.pending_compact),
+                  Now - ReqAt >= TimeoutMs],
+    lists:foldl(
+        fun({Hash, Peer}, {Acc, DroppedAcc}) ->
+            HeightRes = resolve_known_block_height(Hash, Acc),
+            PC2 = maps:remove(Hash, Acc#state.pending_compact),
+            CA2 = maps:remove(Hash, Acc#state.cmpct_attempted),
+            H2H2 = maps:remove(Hash, Acc#state.hash_to_height),
+            NF2 = add_notfound_peer(Hash, Peer, Acc#state.notfound_from),
+            beamchain_peer:add_misbehavior(Peer, 50),
+            Acc1 = Acc#state{pending_compact = PC2,
+                             cmpct_attempted = CA2,
+                             hash_to_height = H2H2,
+                             notfound_from = NF2},
+            case HeightRes of
+                {ok, Height} ->
+                    case maps:is_key(Height, Acc1#state.in_flight)
+                         orelse maps:is_key(Height, Acc1#state.downloaded) of
+                        true -> {Acc1, DroppedAcc};
+                        false -> {Acc1, [{Height, Hash} | DroppedAcc]}
+                    end;
+                unknown ->
+                    {Acc1, DroppedAcc}
+            end
+        end,
+        {State0, []},
+        Expired).
 
 %%% ===================================================================
 %%% Internal: BIP152 compact block handling
@@ -2942,17 +3164,18 @@ is_cmpct_already_have(BlockHash, State) ->
 
 is_cmpct_fallback_active(BlockHash, State) ->
     Now = erlang:monotonic_time(millisecond),
+    TimeoutMs = unsolicited_timeout_ms(),
     case maps:find(BlockHash, State#state.cmpct_attempted) of
-        {ok, AttemptAt} when Now - AttemptAt < ?INITIAL_TIMEOUT_MS ->
-            has_live_cmpct_owner(BlockHash, Now, State);
+        {ok, AttemptAt} when Now - AttemptAt < TimeoutMs ->
+            has_live_cmpct_owner(BlockHash, Now, TimeoutMs, State);
         _ ->
             false
     end.
 
-has_live_cmpct_owner(BlockHash, Now, State) ->
+has_live_cmpct_owner(BlockHash, Now, TimeoutMs, State) ->
     InPending = case maps:find(BlockHash, State#state.pending_compact) of
         {ok, {_PS, ReqAt, ReqPeer}} ->
-            Now - ReqAt < ?INITIAL_TIMEOUT_MS
+            Now - ReqAt < TimeoutMs
             andalso is_cmpct_owner_alive(ReqPeer);
         error ->
             false
@@ -2961,7 +3184,7 @@ has_live_cmpct_owner(BlockHash, Now, State) ->
         {ok, Height} ->
             case maps:find(Height, State#state.in_flight) of
                 {ok, {IFPeer, IFReqAt, BlockHash}} ->
-                    Now - IFReqAt < ?INITIAL_TIMEOUT_MS
+                    Now - IFReqAt < TimeoutMs
                     andalso is_cmpct_owner_alive(IFPeer);
                 _ ->
                     false
@@ -2984,7 +3207,8 @@ note_cmpct_announcer_height(Peer, Header, BlockHash, State) ->
             case resolve_unsolicited_cmpct_height(BlockHash, PrevHash) of
                 {ok, H0} ->
                     Known = (catch header_chain_hash(H0)) =:= {ok, BlockHash}
-                            orelse (catch beamchain_db:has_block(BlockHash)) =:= true,
+                            orelse (catch beamchain_db:has_block(BlockHash)) =:= true
+                            orelse maps:is_key(BlockHash, State#state.pending_compact),
                     case Known of
                         true ->
                             State#state{peers = bump_peer_height(Peer, H0,
@@ -3157,15 +3381,18 @@ request_unsolicited_full_block(Peer, BlockHash, PrevHash, {ok, Height}, State) -
                     State;
                 false ->
                     Now = erlang:monotonic_time(millisecond),
+                    TimeoutMs = unsolicited_timeout_ms(),
                     StateBumped = State#state{
                         peers = bump_peer_height(Peer, Height, State#state.peers)
                     },
                     case maps:find(Height, StateBumped#state.in_flight) of
                         {ok, {ReqPeer, ReqAt, BlockHash}} ->
-                            case Now - ReqAt < ?INITIAL_TIMEOUT_MS
+                            case Now - ReqAt < TimeoutMs
                                  andalso is_cmpct_owner_alive(ReqPeer) of
                                 true ->
-                                    mark_cmpct_attempted(BlockHash, StateBumped);
+                                    sync_unsolicited_stall_timer(
+                                        mark_cmpct_attempted(BlockHash,
+                                                             StateBumped));
                                 false ->
                                     Stats1 = decrement_peer_in_flight(
                                                  ReqPeer,
@@ -3184,7 +3411,9 @@ request_unsolicited_full_block(Peer, BlockHash, PrevHash, {ok, Height}, State) -
                                         BlockHash,
                                         StateBumped#state{in_flight = IF2,
                                                           peer_stats = Stats2}),
-                                    request_full_block(Peer, BlockHash, StateR)
+                                    sync_unsolicited_stall_timer(
+                                        request_full_block(Peer, BlockHash,
+                                                           StateR))
                             end;
                         {ok, _OtherInFlight} ->
                             StateBumped;
@@ -3216,14 +3445,18 @@ request_unsolicited_full_block(Peer, BlockHash, PrevHash, {ok, Height}, State) -
                                     download_queue = Queue2,
                                     target_height = Target2
                                 }),
-                            request_full_block(Peer, BlockHash, State2)
+                            sync_unsolicited_stall_timer(
+                                request_full_block(Peer, BlockHash, State2))
                     end
             end
     end.
 
 clear_registered_block_request(BlockHash, State0) ->
-    State = clear_cmpct_attempted(BlockHash, State0),
-    case maps:take(BlockHash, State#state.hash_to_height) of
+    State1 = clear_cmpct_attempted(BlockHash, State0),
+    State = State1#state{
+        notfound_from = maps:remove(BlockHash, State1#state.notfound_from)
+    },
+    State2 = case maps:take(BlockHash, State#state.hash_to_height) of
         {Height, H2H2} ->
             case maps:find(Height, State#state.in_flight) of
                 {ok, {ReqPeer, _ReqAt, BlockHash}} ->
@@ -3238,7 +3471,8 @@ clear_registered_block_request(BlockHash, State0) ->
             end;
         error ->
             State
-    end.
+    end,
+    sync_unsolicited_stall_timer(State2).
 
 do_handle_cmpctblock(Peer, CmpctBlock, BlockHash, Height, State) ->
     %% MAX_CMPCTBLOCK_DEPTH guard (Core net_processing.cpp:2466).
@@ -3452,12 +3686,13 @@ handle_peer_disconnect(Peer, State0) ->
         syncing ->
             fill_pipeline(State3);
         _ ->
-            lists:foldl(
+            SReassigned = lists:foldl(
                 fun({Height, Hash}, Acc) ->
                     reassign_unsolicited_block(Height, Hash, Acc)
                 end,
                 State3#state{download_queue = []},
-                lists:keysort(1, DroppedPairs))
+                lists:keysort(1, DroppedPairs)),
+            sync_unsolicited_stall_timer(SReassigned)
     end.
 
 drop_peer_pending_compact(Peer, #state{pending_compact = PC,
@@ -3473,7 +3708,9 @@ drop_peer_pending_compact(Peer, #state{pending_compact = PC,
     State#state{pending_compact = PC2, cmpct_attempted = CA2}.
 
 reassign_unsolicited_block(Height, Hash, State) ->
-    case get_available_peers(Height, State) of
+    Candidates = [P || P <- get_available_peers(Height, State),
+                       not said_notfound(P, Hash, State)],
+    case Candidates of
         [NextPeer | _] ->
             Now = erlang:monotonic_time(millisecond),
             IF2 = maps:put(Height, {NextPeer, Now, Hash},
@@ -3490,7 +3727,8 @@ reassign_unsolicited_block(Height, Hash, State) ->
                 State#state{in_flight = IF2,
                             hash_to_height = H2H2,
                             peer_stats = AllStats2}),
-            request_full_block(NextPeer, Hash, State2);
+            sync_unsolicited_stall_timer(
+                request_full_block(NextPeer, Hash, State2));
         [] ->
             State
     end.
@@ -3532,7 +3770,7 @@ maybe_complete(#state{in_flight = InFlight, downloaded = Downloaded,
             report_progress(State2),
             %% Notify sync coordinator
             beamchain_sync:notify_blocks_complete(TargetH),
-            State2#state{status = complete};
+            sync_unsolicited_stall_timer(State2#state{status = complete});
         false ->
             %% Still have in-flight or downloaded blocks to process
             State

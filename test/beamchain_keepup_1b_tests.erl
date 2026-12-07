@@ -26,13 +26,31 @@
 %%%      the pending compact block reconstruction and connects the tip
 %%%      rather than being silently dropped and leaking `pending_compact`.
 %%%
-%%%   4. `siphash_nif_accelerates_large_mempool_compact_reconstruct`:
+%%%   4. `complete_getdata_notfound_reassigns_and_connects`:
+%%%      When `status = complete` and the initial tip `getdata` owner
+%%%      replies `notfound`, `block_sync` clears the attempt, requests the
+%%%      block from another peer that already announced it, and connects.
+%%%
+%%%   5. `complete_getdata_silent_owner_timeout_reassigns`:
+%%%      When `status = complete` and the initial tip `getdata` owner
+%%%      stays silent past the timeout, the armed watchdog timer expires
+%%%      the attempt and requests the block from another peer that already
+%%%      announced, without waiting for a second `cmpctblock`.
+%%%
+%%%   6. `complete_unrequested_blocktxn_does_not_move_tip`,
+%%%      `complete_wrong_peer_blocktxn_does_not_move_tip`,
+%%%      `complete_blocktxn_check_block_error_does_not_connect`:
+%%%      In `status = complete`, an unrequested `blocktxn` and a wrong-peer
+%%%      `blocktxn` are ignored without moving the tip, and a filled block
+%%%      whose `check_block` fails is rejected without connecting.
+%%%
+%%%   7. `siphash_nif_accelerates_large_mempool_compact_reconstruct`:
 %%%      C NIF `siphash_uint256` matches pure-Erlang SipHash-2-4 across
 %%%      64-bit boundary keys (`0`, `2^63-1`, `2^63`, `2^64-1`) and drops
 %%%      `try_reconstruct` over a 25,000-tx mempool by >10x in BEAM
 %%%      reductions (eliminating 14-round pure-Erlang bignum churn).
 %%%
-%%%   5. `mempool_block_removal_and_cluster_ops_are_sublinear_in_pool_size`:
+%%%   8. `mempool_block_removal_and_cluster_ops_are_sublinear_in_pool_size`:
 %%%      With a multi-thousand-tx mempool containing 100 2-tx CPFP
 %%%      clusters, `remove_for_block_with_txs` (including `do_expire_old`
 %%%      and `do_trim_to_size`), `do_prioritise_transaction/3`, and
@@ -180,141 +198,354 @@ bs_teardown(Tab) ->
     ets:delete(Tab),
     flush_mailbox().
 
+with_bs(Fun) ->
+    Tab = bs_setup(),
+    try
+        Fun(Tab)
+    after
+        bs_teardown(Tab)
+    end.
+
 block_sync_keepup_test_() ->
-    {foreach, fun bs_setup/0, fun bs_teardown/1,
-     [fun(T) -> {"already stored or buffered block skips duplicate cmpctblock "
-                 "reconstruction across peers",
-                 fun() -> already_stored_block_skips_cmpctblock_reconstruct(T) end} end,
-      fun(T) -> {"multi-peer partial cmpctblock storm runs try_reconstruct once, "
-                 "emits one getdata, and recovers on requester disconnect",
-                 fun() -> multi_peer_partial_cmpctblock_storm_dedups_reconstruct_and_getdata(T) end} end,
-      fun(T) -> {"post-IBD complete state processes pending blocktxn reply and "
-                 "connects tip",
-                 fun() -> post_ibd_complete_state_processes_pending_blocktxn(T) end} end]}.
+    [{"already stored or buffered block skips duplicate cmpctblock "
+      "reconstruction across peers",
+      fun already_stored_block_skips_cmpctblock_reconstruct/0},
+     {"multi-peer partial cmpctblock storm runs try_reconstruct once, "
+      "emits one getdata, and recovers on requester disconnect",
+      fun multi_peer_partial_cmpctblock_storm_dedups_reconstruct_and_getdata/0},
+     {"post-IBD complete state processes pending blocktxn reply and "
+      "connects tip",
+      fun post_ibd_complete_state_processes_pending_blocktxn/0},
+     {"status complete: peer A is sent getdata for the tip, A replies "
+      "notfound, the block is requested from another announcer and connects",
+      fun complete_getdata_notfound_reassigns_and_connects/0},
+     {"status complete: the getdata owner stays silent past the timeout, "
+      "and the block is requested from another peer that already announced, "
+      "with no second cmpctblock",
+      fun complete_getdata_silent_owner_timeout_reassigns/0},
+     {"status complete: unrequested blocktxn is ignored and does not move "
+      "the tip",
+      fun complete_unrequested_blocktxn_does_not_move_tip/0},
+     {"status complete: wrong-peer blocktxn is ignored and does not move "
+      "the tip",
+      fun complete_wrong_peer_blocktxn_does_not_move_tip/0},
+     {"status complete: blocktxn fill whose check_block returns an error "
+      "does not connect",
+      fun complete_blocktxn_check_block_error_does_not_connect/0}].
 
-already_stored_block_skips_cmpctblock_reconstruct(Tab) ->
-    ets:insert(Tab, {tip, {height_hash(101), 101}}),
-    ets:insert(Tab, {header_tip, 101}),
-    ets:insert(Tab, {has_blocks, #{height_hash(101) => true}}),
-    ok = meck:expect(beamchain_compact_block, try_reconstruct,
-                     fun(_, _) -> {ok, mk_block(101)} end),
+already_stored_block_skips_cmpctblock_reconstruct() ->
+    with_bs(fun(Tab) ->
+        ets:insert(Tab, {tip, {height_hash(101), 101}}),
+        ets:insert(Tab, {header_tip, 101}),
+        ets:insert(Tab, {has_blocks, #{height_hash(101) => true}}),
+        ok = meck:expect(beamchain_compact_block, try_reconstruct,
+                         fun(_, _) -> {ok, mk_block(101)} end),
 
-    Peers = [new_peer(Tab) || _ <- lists:seq(1, 20)],
-    PeersMap = maps:from_list([{P, #{start_height => 100, direction => inbound}}
-                               || P <- Peers]),
-    StatsMap = maps:from_list([{P, 0} || P <- Peers]),
-    S0 = beamchain_block_sync:test_state(#{
-        status           => complete,
-        next_to_validate => 102,
-        target_height    => 101,
-        peers            => PeersMap,
-        peer_stats       => StatsMap
-    }),
+        Peers = [new_peer(Tab) || _ <- lists:seq(1, 20)],
+        PeersMap = maps:from_list([{P, #{start_height => 100, direction => inbound}}
+                                   || P <- Peers]),
+        StatsMap = maps:from_list([{P, 0} || P <- Peers]),
+        S0 = beamchain_block_sync:test_state(#{
+            status           => complete,
+            next_to_validate => 102,
+            target_height    => 101,
+            peers            => PeersMap,
+            peer_stats       => StatsMap
+        }),
 
-    SFinal = lists:foldl(
-        fun(P, St) ->
-            {noreply, St2} = beamchain_block_sync:handle_cast(
-                               {cmpctblock, P, cmpct_msg(101)}, St),
-            St2
-        end, S0, Peers),
+        SFinal = lists:foldl(
+            fun(P, St) ->
+                {noreply, St2} = beamchain_block_sync:handle_cast(
+                                   {cmpctblock, P, cmpct_msg(101)}, St),
+                St2
+            end, S0, Peers),
 
-    ?assertEqual(0, meck:num_calls(beamchain_compact_block, try_reconstruct, '_')),
-    ?assertEqual([], getdata_calls(Tab)),
-    %% Announcing peers' known best_height is still updated to 101.
-    FinalPeers = beamchain_block_sync:test_get(peers, SFinal),
-    lists:foreach(
-        fun(P) ->
-            Info = maps:get(P, FinalPeers),
-            ?assertEqual(101, maps:get(best_height, Info, 0))
-        end, Peers).
+        ?assertEqual(0, meck:num_calls(beamchain_compact_block, try_reconstruct, '_')),
+        ?assertEqual([], getdata_calls(Tab)),
+        %% Announcing peers' known best_height is still updated to 101.
+        FinalPeers = beamchain_block_sync:test_get(peers, SFinal),
+        lists:foreach(
+            fun(P) ->
+                Info = maps:get(P, FinalPeers),
+                ?assertEqual(101, maps:get(best_height, Info, 0))
+            end, Peers)
+    end).
 
-multi_peer_partial_cmpctblock_storm_dedups_reconstruct_and_getdata(Tab) ->
-    ok = meck:expect(beamchain_compact_block, try_reconstruct,
-                     fun(_, _) -> {partial, ps} end),
-    ok = meck:expect(beamchain_compact_block, get_missing_indices,
-                     fun(ps) -> [1] end),
-    Peers = [new_peer(Tab) || _ <- lists:seq(1, 25)],
-    [P1, P2 | _] = Peers,
-    PeerEntries = [#{pid => P, connected => true, direction => outbound,
-                     info => #{start_height => 100, direction => outbound}}
-                   || P <- Peers],
-    ets:insert(Tab, {peers, PeerEntries}),
-    PeersMap = maps:from_list([{P, #{start_height => 100, direction => outbound}}
-                               || P <- Peers]),
-    StatsMap = maps:from_list([{P, 0} || P <- Peers]),
+multi_peer_partial_cmpctblock_storm_dedups_reconstruct_and_getdata() ->
+    with_bs(fun(Tab) ->
+        ok = meck:expect(beamchain_compact_block, try_reconstruct,
+                         fun(_, _) -> {partial, ps} end),
+        ok = meck:expect(beamchain_compact_block, get_missing_indices,
+                         fun(ps) -> [1] end),
+        Peers = [new_peer(Tab) || _ <- lists:seq(1, 25)],
+        [P1, P2 | _] = Peers,
+        PeerEntries = [#{pid => P, connected => true, direction => outbound,
+                         info => #{start_height => 100, direction => outbound}}
+                       || P <- Peers],
+        ets:insert(Tab, {peers, PeerEntries}),
+        PeersMap = maps:from_list([{P, #{start_height => 100, direction => outbound}}
+                                   || P <- Peers]),
+        StatsMap = maps:from_list([{P, 0} || P <- Peers]),
 
-    S0 = beamchain_block_sync:test_state(#{
-        status           => complete,
-        next_to_validate => 101,
-        target_height    => 100,
-        peers            => PeersMap,
-        peer_stats       => StatsMap
-    }),
+        S0 = beamchain_block_sync:test_state(#{
+            status           => complete,
+            next_to_validate => 101,
+            target_height    => 100,
+            peers            => PeersMap,
+            peer_stats       => StatsMap
+        }),
 
-    %% Negative control: a malformed empty cmpctblock for 101 from an attacker
-    %% must not poison deduplication or suppress P1's valid cmpctblock.
-    PBad = new_peer(Tab),
-    EmptyCmpct101 = #{header => mk_header(101), nonce => 0,
-                      short_ids => [], prefilled_txns => []},
-    {noreply, S0a} = beamchain_block_sync:handle_cast(
-                       {cmpctblock, PBad, EmptyCmpct101}, S0),
+        %% Negative control: a malformed empty cmpctblock for 101 from an attacker
+        %% must not poison deduplication or suppress P1's valid cmpctblock.
+        PBad = new_peer(Tab),
+        EmptyCmpct101 = #{header => mk_header(101), nonce => 0,
+                          short_ids => [], prefilled_txns => []},
+        {noreply, S0a} = beamchain_block_sync:handle_cast(
+                           {cmpctblock, PBad, EmptyCmpct101}, S0),
 
-    %% First 12 peers announce cmpctblock(101) while status = complete.
-    {FirstWave, SecondWave} = lists:split(12, Peers),
-    S1 = lists:foldl(
-        fun(P, St) ->
-            {noreply, St2} = beamchain_block_sync:handle_cast(
-                               {cmpctblock, P, cmpct_msg(101)}, St),
-            St2
-        end, S0a, FirstWave),
+        %% First 12 peers announce cmpctblock(101) while status = complete.
+        {FirstWave, SecondWave} = lists:split(12, Peers),
+        S1 = lists:foldl(
+            fun(P, St) ->
+                {noreply, St2} = beamchain_block_sync:handle_cast(
+                                   {cmpctblock, P, cmpct_msg(101)}, St),
+                St2
+            end, S0a, FirstWave),
 
-    %% header_sync stores 101 and re-arms block_sync to syncing while the
-    %% remaining 13 peers' cmpctblocks are still queued ahead of P1's block.
-    ets:insert(Tab, {header_tip, 101}),
-    {noreply, S2} = beamchain_block_sync:handle_cast(
-                      {start_sync, #{target_height => 101}}, S1),
+        %% header_sync stores 101 and re-arms block_sync to syncing while the
+        %% remaining 13 peers' cmpctblocks are still queued ahead of P1's block.
+        ets:insert(Tab, {header_tip, 101}),
+        {noreply, S2} = beamchain_block_sync:handle_cast(
+                          {start_sync, #{target_height => 101}}, S1),
 
-    S3 = lists:foldl(
-        fun(P, St) ->
-            {noreply, St2} = beamchain_block_sync:handle_cast(
-                               {cmpctblock, P, cmpct_msg(101)}, St),
-            St2
-        end, S2, SecondWave),
+        S3 = lists:foldl(
+            fun(P, St) ->
+                {noreply, St2} = beamchain_block_sync:handle_cast(
+                                   {cmpctblock, P, cmpct_msg(101)}, St),
+                St2
+            end, S2, SecondWave),
 
-    %% Across all 25 announcing peers, try_reconstruct ran ONLY ONCE and
-    %% getdata(101) was sent ONLY ONCE (to P1), with 0 getblocktxn storms.
-    ?assertEqual(1, meck:num_calls(beamchain_compact_block, try_reconstruct, '_')),
-    ?assertEqual([{P1, [height_hash(101)]}], getdata_calls(Tab)),
-    ?assertEqual([], getblocktxn_calls(Tab)),
+        %% Across all 25 announcing peers, try_reconstruct ran ONLY ONCE and
+        %% getdata(101) was sent ONLY ONCE (to P1), with 0 getblocktxn storms.
+        ?assertEqual(1, meck:num_calls(beamchain_compact_block, try_reconstruct, '_')),
+        ?assertEqual([{P1, [height_hash(101)]}], getdata_calls(Tab)),
+        ?assertEqual([], getblocktxn_calls(Tab)),
 
-    %% Liveness recovery: if P1 disconnects before delivering the full block,
-    %% block_sync immediately re-requests height 101 from another announcer
-    %% (whose advertised height was bumped to 101) and connects it.
-    {noreply, S4} = beamchain_block_sync:handle_cast({peer_disconnected, P1}, S3),
-    CallsAfterDisc = getdata_calls(Tab),
-    ?assertEqual(2, length(CallsAfterDisc)),
-    [{P1, _}, {FallbackPeer, [FallbackHash]}] = CallsAfterDisc,
-    ?assertNotEqual(P1, FallbackPeer),
-    ?assertEqual(height_hash(101), FallbackHash),
+        %% Liveness recovery: if P1 disconnects before delivering the full block,
+        %% block_sync immediately re-requests height 101 from another announcer
+        %% (whose advertised height was bumped to 101) and connects it.
+        {noreply, S4} = beamchain_block_sync:handle_cast({peer_disconnected, P1}, S3),
+        CallsAfterDisc = getdata_calls(Tab),
+        ?assertEqual(2, length(CallsAfterDisc)),
+        [{P1, _}, {FallbackPeer, [FallbackHash]}] = CallsAfterDisc,
+        ?assertNotEqual(P1, FallbackPeer),
+        ?assertEqual(height_hash(101), FallbackHash),
 
-    {noreply, S5} = beamchain_block_sync:handle_cast(
-                      {block, FallbackPeer, mk_block(101)}, S4),
-    ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
-    ?assertEqual(complete, beamchain_block_sync:test_get(status, S5)),
-    _ = P2.
+        {noreply, S5} = beamchain_block_sync:handle_cast(
+                          {block, FallbackPeer, mk_block(101)}, S4),
+        ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
+        ?assertEqual(complete, beamchain_block_sync:test_get(status, S5)),
+        _ = P2
+    end).
 
-post_ibd_complete_state_processes_pending_blocktxn(Tab) ->
+post_ibd_complete_state_processes_pending_blocktxn() ->
+    with_bs(fun(Tab) ->
+        {P1, SComplete} = seed_complete_pending_blocktxn(Tab),
+        ok = meck:expect(beamchain_compact_block, fill_block,
+                         fun(partial_101, [missing_tx]) -> {ok, mk_block(101)} end),
+
+        {noreply, SAfter} = beamchain_block_sync:handle_cast(
+            {blocktxn, P1, #{block_hash => height_hash(101),
+                             transactions => [missing_tx]}},
+            SComplete),
+        ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
+        ?assertEqual(102, beamchain_block_sync:test_get(next_to_validate, SAfter))
+    end).
+
+complete_getdata_notfound_reassigns_and_connects() ->
+    with_bs(fun(Tab) ->
+        ets:insert(Tab, {header_tip, 101}),
+        ok = meck:expect(beamchain_compact_block, try_reconstruct,
+                         fun(_, _) -> {partial, ps} end),
+        PeerA = new_peer(Tab),
+        PeerB = new_peer(Tab),
+        PeerStale = new_peer(Tab),
+        PeersMap = #{
+            PeerA     => #{start_height => 100, direction => outbound},
+            PeerB     => #{start_height => 100, direction => inbound},
+            PeerStale => #{start_height => 100, direction => outbound}
+        },
+        StatsMap = #{PeerA => 0, PeerB => 0, PeerStale => 0},
+        S0 = beamchain_block_sync:test_state(#{
+            status           => complete,
+            next_to_validate => 101,
+            target_height    => 100,
+            peers            => PeersMap,
+            peer_stats       => StatsMap
+        }),
+
+        %% Peer A is sent getdata for tip 101; Peer B also announced 101.
+        {noreply, S1} = beamchain_block_sync:handle_cast(
+                           {cmpctblock, PeerA, cmpct_msg(101)}, S0),
+        {noreply, S2} = beamchain_block_sync:handle_cast(
+                           {cmpctblock, PeerB, cmpct_msg(101)}, S1),
+        PreNotfoundCalls = getdata_calls(Tab),
+
+        %% Peer A replies notfound -> block 101 is requested from Peer B
+        %% (not Peer A and not unannounced PeerStale) and connects.
+        {noreply, S3} = beamchain_block_sync:handle_cast(
+                           {notfound, PeerA,
+                            [{?MSG_WITNESS_BLOCK, height_hash(101)}]},
+                           S2),
+        PostNotfoundCalls = lists:nthtail(length(PreNotfoundCalls),
+                                          getdata_calls(Tab)),
+        ?assertEqual([{PeerB, [height_hash(101)]}], PostNotfoundCalls),
+        ?assertEqual([{PeerA, [height_hash(101)]}], PreNotfoundCalls),
+        ?assertMatch(#{101 := {PeerB, _, _}},
+                     beamchain_block_sync:test_get(in_flight, S3)),
+        ?assert(lists:member(
+                    PeerA,
+                    maps:get(height_hash(101),
+                             beamchain_block_sync:test_get(notfound_from, S3),
+                             []))),
+
+        {noreply, S4} = beamchain_block_sync:handle_cast(
+                           {block, PeerB, mk_block(101)}, S3),
+        ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
+        ?assertEqual(complete, beamchain_block_sync:test_get(status, S4)),
+        ?assertEqual(102, beamchain_block_sync:test_get(next_to_validate, S4)),
+        ?assertEqual(#{}, beamchain_block_sync:test_get(in_flight, S4))
+    end).
+
+complete_getdata_silent_owner_timeout_reassigns() ->
+    with_bs(fun(Tab) ->
+        application:set_env(beamchain, unsolicited_block_timeout_ms, 120),
+        try
+            ets:insert(Tab, {header_tip, 101}),
+            ok = meck:expect(beamchain_compact_block, try_reconstruct,
+                             fun(_, _) -> {partial, ps} end),
+            PeerA = new_peer(Tab),
+            PeerB = new_peer(Tab),
+            PeerStale = new_peer(Tab),
+            PeersMap = #{
+                PeerA     => #{start_height => 100, direction => outbound},
+                PeerB     => #{start_height => 100, direction => inbound},
+                PeerStale => #{start_height => 100, direction => outbound}
+            },
+            StatsMap = #{PeerA => 0, PeerB => 0, PeerStale => 0},
+            S0 = beamchain_block_sync:test_state(#{
+                status           => complete,
+                next_to_validate => 101,
+                target_height    => 100,
+                peers            => PeersMap,
+                peer_stats       => StatsMap
+            }),
+
+            %% Peer A gets initial tip getdata(101); Peer B also announced 101.
+            {noreply, S1} = beamchain_block_sync:handle_cast(
+                               {cmpctblock, PeerA, cmpct_msg(101)}, S0),
+            {noreply, S2} = beamchain_block_sync:handle_cast(
+                               {cmpctblock, PeerB, cmpct_msg(101)}, S1),
+            PreTimeoutCalls = getdata_calls(Tab),
+
+            %% Peer A stays silent past the timeout; with no second cmpctblock,
+            %% the armed complete-state watchdog timer fires and requests 101
+            %% from Peer B.
+            S3 = receive
+                stall_check ->
+                    {noreply, ST} = beamchain_block_sync:handle_info(
+                                       stall_check, S2),
+                    ST
+            after 1500 ->
+                ?assertEqual(stall_timer_fired, no_stall_timer_armed)
+            end,
+            PostTimeoutCalls = lists:nthtail(length(PreTimeoutCalls),
+                                             getdata_calls(Tab)),
+            ?assertEqual([{PeerB, [height_hash(101)]}], PostTimeoutCalls),
+            ?assertEqual([{PeerA, [height_hash(101)]}], PreTimeoutCalls),
+            ?assertMatch(#{101 := {PeerB, _, _}},
+                         beamchain_block_sync:test_get(in_flight, S3)),
+
+            {noreply, S4} = beamchain_block_sync:handle_cast(
+                               {block, PeerB, mk_block(101)}, S3),
+            ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
+            ?assertEqual(complete, beamchain_block_sync:test_get(status, S4)),
+            ?assertEqual(102, beamchain_block_sync:test_get(next_to_validate, S4)),
+            ?assertEqual(#{}, beamchain_block_sync:test_get(in_flight, S4))
+        after
+            application:unset_env(beamchain, unsolicited_block_timeout_ms)
+        end
+    end).
+
+complete_unrequested_blocktxn_does_not_move_tip() ->
+    with_bs(fun(Tab) ->
+        ets:insert(Tab, {header_tip, 101}),
+        P1 = new_peer(Tab),
+        ok = meck:expect(beamchain_compact_block, fill_block,
+                         fun(_, _) -> {ok, mk_block(101)} end),
+        S0 = beamchain_block_sync:test_state(#{
+            status           => complete,
+            next_to_validate => 101,
+            target_height    => 100,
+            peers            => #{P1 => #{start_height => 101, direction => outbound}},
+            peer_stats       => #{P1 => 0}
+        }),
+        {noreply, S1} = beamchain_block_sync:handle_cast(
+            {blocktxn, P1, #{block_hash => height_hash(101),
+                             transactions => [missing_tx]}},
+            S0),
+        ?assertEqual(0, meck:num_calls(beamchain_compact_block, fill_block, '_')),
+        ?assertEqual(0, meck:num_calls(beamchain_chainstate, connect_block, '_')),
+        ?assertMatch([{tip, {_, 100}}], ets:lookup(Tab, tip)),
+        ?assertEqual(101, beamchain_block_sync:test_get(next_to_validate, S1))
+    end).
+
+complete_wrong_peer_blocktxn_does_not_move_tip() ->
+    with_bs(fun(Tab) ->
+        {P1, SComplete} = seed_complete_pending_blocktxn(Tab),
+        PStranger = new_peer(Tab),
+        ok = meck:expect(beamchain_compact_block, fill_block,
+                         fun(_, _) -> {ok, mk_block(101)} end),
+        ?assertEqual([{P1, height_hash(101)}], getblocktxn_calls(Tab)),
+
+        {noreply, SAfter} = beamchain_block_sync:handle_cast(
+            {blocktxn, PStranger, #{block_hash => height_hash(101),
+                                    transactions => [missing_tx]}},
+            SComplete),
+        ?assertEqual(0, meck:num_calls(beamchain_compact_block, fill_block, '_')),
+        ?assertEqual(0, meck:num_calls(beamchain_chainstate, connect_block, '_')),
+        ?assertEqual(0, meck:num_calls(beamchain_peer, add_misbehavior, '_')),
+        ?assertMatch([{tip, {_, 100}}], ets:lookup(Tab, tip)),
+        ?assertEqual(101, beamchain_block_sync:test_get(next_to_validate, SAfter))
+    end).
+
+complete_blocktxn_check_block_error_does_not_connect() ->
+    with_bs(fun(Tab) ->
+        {P1, SComplete} = seed_complete_pending_blocktxn(Tab),
+        ok = meck:expect(beamchain_compact_block, fill_block,
+                         fun(partial_101, [missing_tx]) -> {ok, mk_block(101)} end),
+        ok = meck:expect(beamchain_validation, check_block,
+                         fun(_, _) -> {error, bad_merkle_root} end),
+
+        {noreply, SAfter} = beamchain_block_sync:handle_cast(
+            {blocktxn, P1, #{block_hash => height_hash(101),
+                             transactions => [missing_tx]}},
+            SComplete),
+        ?assertEqual(1, meck:num_calls(beamchain_compact_block, fill_block, '_')),
+        ?assertEqual(1, meck:num_calls(beamchain_validation, check_block, '_')),
+        ?assertEqual(0, meck:num_calls(beamchain_chainstate, connect_block, '_')),
+        ?assert(meck:called(beamchain_peer, add_misbehavior, [P1, 20])),
+        ?assertMatch([{tip, {_, 100}}], ets:lookup(Tab, tip)),
+        ?assertEqual(101, beamchain_block_sync:test_get(next_to_validate, SAfter))
+    end).
+
+seed_complete_pending_blocktxn(Tab) ->
     ets:insert(Tab, {header_tip, 101}),
     P1 = new_peer(Tab),
     ok = meck:expect(beamchain_compact_block, try_reconstruct,
                      fun(_, _) -> {partial, partial_101} end),
     ok = meck:expect(beamchain_compact_block, get_missing_indices,
                      fun(partial_101) -> [1] end),
-    ok = meck:expect(beamchain_compact_block, fill_block,
-                     fun(partial_101, [missing_tx]) -> {ok, mk_block(101)} end),
-
-    %% Seed pending_compact via do_handle_cmpctblock, then transition to
-    %% status = complete before the peer's blocktxn arrives.
     S0 = beamchain_block_sync:test_state(#{
         status           => syncing,
         next_to_validate => 101,
@@ -327,17 +558,10 @@ post_ibd_complete_state_processes_pending_blocktxn(Tab) ->
     }),
     S1 = beamchain_block_sync:do_handle_cmpctblock(
            P1, cmpct_msg(101), height_hash(101), 101, S0),
-    %% Simulate status = complete (post-IBD tip state) with pending_compact active.
     %% Element 2 of #state{} is `status`.
     SComplete = setelement(2, S1, complete),
     ?assertEqual(complete, beamchain_block_sync:test_get(status, SComplete)),
-
-    {noreply, SAfter} = beamchain_block_sync:handle_cast(
-        {blocktxn, P1, #{block_hash => height_hash(101),
-                         transactions => [missing_tx]}},
-        SComplete),
-    ?assertMatch([{tip, {_, 101}}], ets:lookup(Tab, tip)),
-    ?assertEqual(102, beamchain_block_sync:test_get(next_to_validate, SAfter)).
+    {P1, SComplete}.
 
 %%% ===================================================================
 %%% Part 2: C NIF SipHash-2-4 + large-mempool compact-block reconstruction
