@@ -14,9 +14,15 @@
 %%     no GIL.
 %%   * The caller does not join the pool (it only waits), so -par=0 auto
 %%     uses every dirty-CPU scheduler, not cores-1.
-%%   * Jobs live in one ETS table (one copy of the block's checks). Workers
-%%     claim the next index via atomics and copy out a single check. More
-%%     workers therefore cannot mean unbounded buffers.
+%%   * Jobs live in one ETS table (`Tab`, one lightweight row per input)
+%%     and per-transaction context (`{Tx, AllPrevOuts}`) lives ONCE per
+%%     transaction in a companion ETS table (`TxTab`), keyed by `TxIdx`.
+%%     ETS deep-copies every inserted row with zero cross-row sharing, so
+%%     embedding `Tx` and `AllPrevOuts` in each per-input row allocates
+%%     O(N_inputs^2) memory (~100+ GiB on a 24,313-input mainnet tx like
+%%     block 980010). Storing per-tx context once keeps ETS O(N_inputs),
+%%     and workers cache the last looked-up `{TxIdx, Tx, AllPrevOuts}` so
+%%     they do not re-copy a large transaction out of ETS on every input.
 %%   * Every check runs. Among failures we keep the minimum {tx,in} order
 %%     so reject reasons are identical at 1 worker and at N (Core's first
 %%     writer wins, which is racy at N>1; we are stricter).
@@ -65,14 +71,14 @@
 -define(STATS_KEY, beamchain_script_check_queue_stats).
 
 -record(script_check, {
-    order       :: {non_neg_integer(), non_neg_integer()},
-    n_in        :: non_neg_integer() | undefined,
-    flags       :: integer() | undefined,
-    script_sig  :: binary() | undefined,
+    order         :: {non_neg_integer(), non_neg_integer()},
+    n_in          :: non_neg_integer() | undefined,
+    flags         :: integer() | undefined,
+    script_sig    :: binary() | undefined,
     script_pubkey :: binary() | undefined,
-    witness     :: [binary()] | undefined,
-    sig_checker :: term() | undefined,
-    check_fun   :: fun(() -> ok | {error, term()}) | undefined
+    witness       :: [binary()] | undefined,
+    amount        :: non_neg_integer() | undefined,
+    check_fun     :: fun(() -> ok | {error, term()}) | undefined
 }).
 
 %%% ===================================================================
@@ -113,14 +119,15 @@ verify(Jobs, Flags) ->
 verify(Jobs, Flags, N) when is_integer(N), N < 1 ->
     verify(Jobs, Flags, 1);
 verify(Jobs, Flags, N) when is_integer(N) ->
-    Checks = expand_jobs(Jobs, Flags),
+    {Checks, TxCtxs} = expand_jobs(Jobs, Flags),
     case Checks of
         [] ->
             record_stats(#{workers => 0, jobs => 0, ets_objects => 0,
+                           tx_ctx_objects => 0, ets_bytes => 0,
                            max_heap_words => ?WORKER_MAX_HEAP_WORDS}),
             ok;
         _ ->
-            run_pool(Checks, N)
+            run_pool(Checks, TxCtxs, N)
     end.
 
 %% @doc Test helper: run 0-arity funs returning `ok | {error, Reason}`.
@@ -133,21 +140,42 @@ verify_funs(Funs, N) ->
 %%% ===================================================================
 
 expand_jobs(Jobs, Flags) ->
-    {PerTx, _} = lists:mapfoldl(fun(Job, TxIdx) ->
-        {expand_job(Job, Flags, TxIdx), TxIdx + 1}
-    end, 0, Jobs),
-    lists:append(PerTx).
+    expand_jobs(Jobs, Flags, 0, [], []).
 
-expand_job(Fun, _Flags, TxIdx) when is_function(Fun, 0) ->
-    [#script_check{order = {TxIdx, 0}, check_fun = Fun}];
-expand_job({Tx, Coins}, Flags, TxIdx) ->
-    AllPrevOuts = [{C#utxo.value, C#utxo.script_pubkey} || C <- Coins],
-    expand_inputs(Tx#transaction.inputs, Coins, Tx, Flags, TxIdx, 0,
-                  AllPrevOuts, []).
+expand_jobs([], _Flags, _TxIdx, ChecksAcc, TxCtxAcc) ->
+    {lists:append(lists:reverse(ChecksAcc)), lists:reverse(TxCtxAcc)};
+expand_jobs([Fun | Rest], Flags, TxIdx, ChecksAcc, TxCtxAcc)
+  when is_function(Fun, 0) ->
+    Check = #script_check{order = {TxIdx, 0}, check_fun = Fun},
+    expand_jobs(Rest, Flags, TxIdx + 1, [[Check] | ChecksAcc], TxCtxAcc);
+expand_jobs([{Tx, Coins} | Rest], Flags, TxIdx, ChecksAcc, TxCtxAcc) ->
+    TxChecks = expand_inputs(Tx#transaction.inputs, Coins, Flags, TxIdx, 0, []),
+    TxCtxAcc1 = case TxChecks of
+        [] ->
+            TxCtxAcc;
+        _ ->
+            AllPrevOuts = case has_taproot_input(Coins) of
+                true -> [{C#utxo.value, C#utxo.script_pubkey} || C <- Coins];
+                false -> undefined
+            end,
+            [{TxIdx, {Tx, AllPrevOuts}} | TxCtxAcc]
+    end,
+    expand_jobs(Rest, Flags, TxIdx + 1, [TxChecks | ChecksAcc], TxCtxAcc1).
 
-expand_inputs([], [], _Tx, _Flags, _TxIdx, _Idx, _Prev, Acc) ->
+%% BIP-341 Taproot is native witness v1 with a 32-byte program; only
+%% sighash_taproot/7 reads AllPrevOuts. Skipping the list when no input
+%% spends a Taproot output avoids allocating an O(N) prevout list for
+%% legacy/SegWit-v0 transactions.
+has_taproot_input([]) ->
+    false;
+has_taproot_input([#utxo{script_pubkey = <<16#51, 32, _:32/binary>>} | _]) ->
+    true;
+has_taproot_input([_ | Rest]) ->
+    has_taproot_input(Rest).
+
+expand_inputs([], [], _Flags, _TxIdx, _Idx, Acc) ->
     lists:reverse(Acc);
-expand_inputs([In | Ins], [Coin | Coins], Tx, Flags, TxIdx, Idx, Prev, Acc) ->
+expand_inputs([In | Ins], [Coin | Coins], Flags, TxIdx, Idx, Acc) ->
     Witness = case In#tx_in.witness of
         undefined -> [];
         W -> W
@@ -159,42 +187,56 @@ expand_inputs([In | Ins], [Coin | Coins], Tx, Flags, TxIdx, Idx, Prev, Acc) ->
         script_sig = In#tx_in.script_sig,
         script_pubkey = Coin#utxo.script_pubkey,
         witness = Witness,
-        sig_checker = {Tx, Idx, Coin#utxo.value, Prev}
+        amount = Coin#utxo.value
     },
-    expand_inputs(Ins, Coins, Tx, Flags, TxIdx, Idx + 1, Prev, [Check | Acc]).
+    expand_inputs(Ins, Coins, Flags, TxIdx, Idx + 1, [Check | Acc]).
 
 %%% ===================================================================
 %%% Bounded pool
 %%% ===================================================================
 
-run_pool(Checks, NWorkers) ->
+run_pool(Checks, TxCtxs, NWorkers) ->
     NJobs = length(Checks),
     N = max(1, min(NWorkers, NJobs)),
     Tab = ets:new(beamchain_script_check_jobs,
                   [public, set, {read_concurrency, true}]),
-    true = ets:insert(Tab, lists:zip(lists:seq(1, NJobs), Checks)),
-    %% Starts at 0 so the first add_get returns 1, matching ETS keys
-    %% 1..NJobs. Putting 1 here skipped job 1 — a 1-input block would
-    %% have accepted without running its only script check.
-    Counter = atomics:new(1, [{signed, false}]),
-    %% Per-job slot, set to ?PASSED by a worker only AFTER the check
-    %% returned ok. Anything else (failed, in flight when a worker was
-    %% killed, never claimed) is re-run by the caller if a worker dies.
-    Done = atomics:new(NJobs, [{signed, false}]),
-    Stats0 = #{workers => N,
-               jobs => NJobs,
-               ets_objects => ets:info(Tab, size),
-               max_heap_words => ?WORKER_MAX_HEAP_WORDS,
-               killed_workers => 0,
-               rerun_checks => 0},
-    record_stats(Stats0),
     try
-        spawn_and_collect(Tab, Counter, Done, N, NJobs, Stats0)
+        TxTab = ets:new(beamchain_script_check_tx_ctx,
+                        [public, set, {read_concurrency, true}]),
+        try
+            true = ets:insert(Tab, lists:zip(lists:seq(1, NJobs), Checks)),
+            case TxCtxs of
+                [] -> ok;
+                _ -> true = ets:insert(TxTab, TxCtxs)
+            end,
+            %% Starts at 0 so the first add_get returns 1, matching ETS keys
+            %% 1..NJobs. Putting 1 here skipped job 1 — a 1-input block would
+            %% have accepted without running its only script check.
+            Counter = atomics:new(1, [{signed, false}]),
+            %% Per-job slot, set to ?PASSED by a worker only AFTER the check
+            %% returned ok. Anything else (failed, in flight when a worker was
+            %% killed, never claimed) is re-run by the caller if a worker dies.
+            Done = atomics:new(NJobs, [{signed, false}]),
+            EtsBytes = (ets:info(Tab, memory) + ets:info(TxTab, memory)) *
+                       erlang:system_info(wordsize),
+            Stats0 = #{workers => N,
+                       jobs => NJobs,
+                       ets_objects => ets:info(Tab, size),
+                       tx_ctx_objects => ets:info(TxTab, size),
+                       ets_bytes => EtsBytes,
+                       max_heap_words => ?WORKER_MAX_HEAP_WORDS,
+                       killed_workers => 0,
+                       rerun_checks => 0},
+            record_stats(Stats0),
+            spawn_and_collect(Tab, TxTab, Counter, Done, N, NJobs, Stats0)
+        after
+            ets:delete(TxTab)
+        end
     after
         ets:delete(Tab)
     end.
 
-spawn_and_collect(Tab, Counter, Done, N, NJobs, Stats0) ->
+spawn_and_collect(Tab, TxTab, Counter, Done, N, NJobs, Stats0) ->
     SpawnOpts = [
         monitor,
         {max_heap_size, #{size => ?WORKER_MAX_HEAP_WORDS,
@@ -203,7 +245,7 @@ spawn_and_collect(Tab, Counter, Done, N, NJobs, Stats0) ->
     ],
     Monitors = lists:foldl(fun(_, Acc) ->
         {_Pid, Ref} = erlang:spawn_opt(fun() ->
-            Fail = worker_drain(Tab, Counter, Done, undefined),
+            Fail = worker_drain(Tab, TxTab, Counter, Done, undefined, undefined),
             exit({check_ok, Fail})
         end, SpawnOpts),
         Acc#{Ref => true}
@@ -224,18 +266,20 @@ spawn_and_collect(Tab, Counter, Done, N, NJobs, Stats0) ->
             %% the min-{tx,in} reason is unchanged.
             Rerun = [I || I <- lists:seq(1, NJobs),
                           atomics:get(Done, I) =/= ?PASSED],
-            {RerunFail, RerunInternal} = lists:foldl(fun(I, {FAcc, IAcc}) ->
+            {RerunFail, RerunInternal, _} = lists:foldl(fun(I, {FAcc, IAcc, TxCache}) ->
                 [{I, Check}] = ets:lookup(Tab, I),
-                case run_check(Check) of
-                    ok -> {FAcc, IAcc};
+                {Res, TxCache1} = run_check(Check, TxTab, TxCache, false),
+                case Res of
+                    ok -> {FAcc, IAcc, TxCache1};
                     {error, Reason} ->
                         {min_fail(FAcc, {Check#script_check.order, Reason}),
-                         IAcc};
+                         IAcc, TxCache1};
                     {internal, Detail} ->
                         {FAcc, min_fail(IAcc, {Check#script_check.order,
-                                               Detail})}
+                                               Detail}),
+                         TxCache1}
                 end
-            end, {undefined, undefined}, Rerun),
+            end, {undefined, undefined, undefined}, Rerun),
             record_stats(Stats0#{killed_workers => Killed,
                                  crashed_workers => length(Crashes),
                                  internal_checks => Internal,
@@ -271,13 +315,14 @@ count_internal(Done, NJobs) ->
         end
     end, 0, lists:seq(1, NJobs)).
 
-worker_drain(Tab, Counter, Done, Acc) ->
+worker_drain(Tab, TxTab, Counter, Done, TxCache, Acc) ->
     Idx = atomics:add_get(Counter, 1, 1),
     case ets:lookup(Tab, Idx) of
         [] ->
             Acc;
         [{Idx, Check}] ->
-            Acc1 = case run_check(Check) of
+            {Res, TxCache1} = run_check(Check, TxTab, TxCache, true),
+            Acc1 = case Res of
                 ok ->
                     atomics:put(Done, Idx, ?PASSED),
                     Acc;
@@ -288,7 +333,7 @@ worker_drain(Tab, Counter, Done, Acc) ->
                     atomics:put(Done, Idx, ?INTERNAL),
                     Acc
             end,
-            worker_drain(Tab, Counter, Done, Acc1)
+            worker_drain(Tab, TxTab, Counter, Done, TxCache1, Acc1)
     end.
 
 %% Returns {MinFail, KilledCount, OtherCrashReasons}. A worker's DOWN
@@ -314,8 +359,9 @@ collect(Map, Acc, Killed, Crashes) ->
 %% ok | {error, Reason} (SCRIPT_ERROR, a verdict) | {internal, Detail}
 %% (a raise: never a verdict). Only throw/1 is a script result; an
 %% error/exit-class exception is INTERNAL.
-run_check(#script_check{check_fun = Fun}) when is_function(Fun, 0) ->
-    try Fun() of
+run_check(#script_check{check_fun = Fun}, _TxTab, TxCache, _ShouldGc)
+  when is_function(Fun, 0) ->
+    Res = try Fun() of
         ok -> ok;
         {error, _} = E -> E;
         true -> ok;
@@ -324,17 +370,48 @@ run_check(#script_check{check_fun = Fun}) when is_function(Fun, 0) ->
         throw:Reason -> {error, Reason};
         error:{script_internal, D} -> {internal, D};
         Class:R -> {internal, {Class, R}}
-    end;
-run_check(#script_check{n_in = Idx, flags = Flags,
+    end,
+    {Res, TxCache};
+run_check(#script_check{order = {TxIdx, _}, n_in = Idx, flags = Flags,
                         script_sig = ScriptSig, script_pubkey = SPK,
-                        witness = Witness, sig_checker = Checker}) ->
-    try beamchain_script:verify_script(ScriptSig, SPK, Witness, Flags,
-                                       Checker) of
+                        witness = Witness, amount = Amount},
+          TxTab, TxCache, ShouldGc) ->
+    {Tx, Prev, TxCache1} = fetch_tx_ctx(TxTab, TxIdx, TxCache, ShouldGc),
+    Checker = {Tx, Idx, Amount, Prev},
+    Res = try beamchain_script:verify_script(ScriptSig, SPK, Witness, Flags,
+                                             Checker) of
         true -> ok;
         false -> {error, {script_verify_failed, Idx}}
     catch
         error:{script_internal, D} -> {internal, D};
         Class:R -> {internal, {Class, R}}
+    end,
+    {Res, TxCache1}.
+
+fetch_tx_ctx(_TxTab, TxIdx, {TxIdx, Tx, Prev} = Cache, _ShouldGc) ->
+    {Tx, Prev, Cache};
+fetch_tx_ctx(TxTab, TxIdx, undefined, _ShouldGc) ->
+    [{TxIdx, {Tx, Prev}}] = ets:lookup(TxTab, TxIdx),
+    {Tx, Prev, {TxIdx, Tx, Prev}};
+fetch_tx_ctx(TxTab, TxIdx, {_OldTxIdx, _OldTx, _OldPrev}, ShouldGc) ->
+    %% Drop old cached transaction reference before loading a new one so
+    %% switching away from a large transaction can reclaim worker heap.
+    fetch_tx_ctx_fresh(TxTab, TxIdx, ShouldGc).
+
+fetch_tx_ctx_fresh(TxTab, TxIdx, ShouldGc) ->
+    case ShouldGc of
+        true -> maybe_gc_worker();
+        false -> ok
+    end,
+    [{TxIdx, {Tx, Prev}}] = ets:lookup(TxTab, TxIdx),
+    {Tx, Prev, {TxIdx, Tx, Prev}}.
+
+maybe_gc_worker() ->
+    case erlang:process_info(self(), total_heap_size) of
+        {total_heap_size, Words} when Words > (?WORKER_MAX_HEAP_WORDS div 4) ->
+            erlang:garbage_collect();
+        _ ->
+            ok
     end.
 
 min_fail(undefined, F) -> F;
